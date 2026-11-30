@@ -184,6 +184,7 @@ class BacktestEngine:
         self._current_cycle = None       # active positional expiry cycle
         self._prev_trade_date = {}       # trading date -> the previous one (premium diff)
         self._premium_diff_cache = {}    # (date, strike, expiry) -> straddle values
+        self._day_candle_cache = {}      # trading date -> (Sensex open, Sensex close)
 
 
     def _parse_entry_time(self) -> int:
@@ -259,6 +260,11 @@ class BacktestEngine:
                     )
                 meta["premium_diff_mode"] = mode
                 meta["premium_diff_operator"] = operator
+            if leg.get("is_prev_day_candle"):
+                colour = str(leg.get("prev_day_candle") or "").strip().lower()
+                if colour not in ("green", "red"):
+                    raise ValueError(f"Leg {index}: prev_day_candle must be 'green' or 'red' (got {colour!r}).")
+                meta["_prev_day_candle"] = colour
 
             sequential_leg_config = leg.get("sequential_leg")
             if sequential_leg_config:
@@ -1211,10 +1217,18 @@ class BacktestEngine:
 
     def execute_leg(self, leg_meta, entry_snapshot: pd.DataFrame, day_df: pd.DataFrame):
         """Execute entry logic for a single leg. Shared by INTRADAY and BTST."""
-        
+
         sequential_leg_meta = leg_meta.get("_sequential_leg_meta")
         if sequential_leg_meta is not None:
             return self._execute_observation_leg(leg_meta, sequential_leg_meta, entry_snapshot, day_df)
+
+        if leg_meta.get("_prev_day_candle") and not self._prev_day_candle_matches(leg_meta, day_df):
+            return {
+                "leg": leg_meta["leg_number"],
+                "position": leg_meta["position_type"],
+                "option": leg_meta["option_type"],
+                "status": "PREV_DAY_CANDLE_SKIPPED",
+            }
 
         expiry = self._resolve_leg_expiry(leg_meta)
         if expiry is None:
@@ -1330,6 +1344,28 @@ class BacktestEngine:
         current = first_open if mode == "open" else first_close
         operator = str(leg_meta.get("premium_diff_operator") or ">=").strip()
         return current >= prev_close if operator == ">=" else current <= prev_close
+
+
+    def _prev_day_candle_matches(self, leg_meta, day_df) -> bool:
+        """Previous trading day's Sensex candle: green when close >= open, red
+        when close <= open. No previous day in the loaded range -> enter."""
+        today = pd.Timestamp(day_df["datetime_utc"].iloc[0]).date()
+        if not self._prev_trade_date:
+            dates = self._trading_dates()
+            self._prev_trade_date = dict(zip(dates[1:], dates))
+        yesterday = self._prev_trade_date.get(today)
+        if yesterday is None:
+            logger.warning(f"Leg {leg_meta['leg_number']}: no trading day before {today} in the loaded range -- entering normally")
+            return True
+        candle = self._day_candle_cache.get(yesterday)
+        if candle is None:
+            frame = self._cycle_frame(yesterday, yesterday)
+            candle = (float(frame["underlying_open"].iloc[0]), float(frame["underlying_price"].iloc[-1])) if len(frame) else (np.nan, np.nan)
+            self._day_candle_cache[yesterday] = candle
+        day_open, day_close = candle
+        if np.isnan(day_open) or np.isnan(day_close):
+            return True
+        return day_close >= day_open if leg_meta["_prev_day_candle"] == "green" else day_close <= day_open
 
 
     def _premium_diff_values(self, yesterday, today, strike, expiry):
@@ -1869,6 +1905,8 @@ class BacktestEngine:
             return self._round_to_tick(entry_price + direction * target_value)
         elif target_type == "PERCENT":
             return self._round_to_tick(entry_price * (1 + direction * target_value / 100))
+        elif target_type == "MTM":
+            return self._round_to_tick(target_value / (QUANTITY * leg_meta.get("lot_size", 1)))
         elif target_type == "UNDERLYING_POINTS":
             return round(underlying_entry_price + spot_direction * target_value, 2)
         elif target_type == "UNDERLYING_PERCENT":
@@ -1899,6 +1937,8 @@ class BacktestEngine:
             return self._round_to_tick(entry_price + direction * stoploss_value)
         elif stoploss_type == "PERCENT":
             return self._round_to_tick(entry_price * (1 + direction * stoploss_value / 100))
+        elif stoploss_type == "MTM":
+            return self._round_to_tick(stoploss_value / (QUANTITY * leg_meta.get("lot_size", 1)))
         elif stoploss_type == "UNDERLYING_POINTS":
             return round(underlying_entry_price + spot_direction * stoploss_value, 2)
         elif stoploss_type == "UNDERLYING_PERCENT":
@@ -1965,7 +2005,7 @@ class BacktestEngine:
 
     @staticmethod
     def _target_hit_mask(high: np.ndarray, low: np.ndarray, underlying_high: np.ndarray, underlying_low: np.ndarray, target_price: float, target_type: str, position_type: str, spot_bullish: bool) -> np.ndarray:
-        if target_type in ("POINTS", "PERCENT"):
+        if target_type in ("POINTS", "PERCENT", "MTM"):
             return high >= target_price if position_type == "BUY" else low <= target_price
         elif target_type in ("UNDERLYING_POINTS", "UNDERLYING_PERCENT"):
             return underlying_high >= target_price if spot_bullish else underlying_low <= target_price
@@ -1973,7 +2013,7 @@ class BacktestEngine:
 
     @staticmethod
     def _stoploss_hit_mask(high: np.ndarray, low: np.ndarray, underlying_high: np.ndarray, underlying_low: np.ndarray, stoploss_price: float, stoploss_type: str, position_type: str, spot_bullish: bool) -> np.ndarray:
-        if stoploss_type in ("POINTS", "PERCENT"):
+        if stoploss_type in ("POINTS", "PERCENT", "MTM"):
             return low <= stoploss_price if position_type == "BUY" else high >= stoploss_price
         elif stoploss_type in ("UNDERLYING_POINTS", "UNDERLYING_PERCENT"):
             return underlying_low <= stoploss_price if spot_bullish else underlying_high >= stoploss_price
@@ -2075,7 +2115,7 @@ class BacktestEngine:
         candle_open = float(bar_open[exit_idx])
         target_gapped_open = (
             target_hit_mask[exit_idx]
-            and leg_meta.get("target_type") in ("POINTS", "PERCENT")
+            and leg_meta.get("target_type") in ("POINTS", "PERCENT", "MTM")
             and (candle_open >= target_price if position_type == "BUY" else candle_open <= target_price)
         )
         underlying_fill = float(close[exit_idx])
@@ -2109,7 +2149,7 @@ class BacktestEngine:
 
         if target_hit_mask[exit_idx] and (target_gapped_open or not stoploss_hit_mask[exit_idx]):
             exit_reason = "TARGET_HIT"
-            if leg_meta.get("target_type") in ("POINTS", "PERCENT"):
+            if leg_meta.get("target_type") in ("POINTS", "PERCENT", "MTM"):
                 exit_fill_price = gap_fill if target_gapped_open else float(target_price)
             else:
                 exit_fill_price = self._underlying_exit_fill(
@@ -2123,7 +2163,7 @@ class BacktestEngine:
                 if isinstance(trailing_stoploss_price, np.ndarray)
                 else trailing_stoploss_price
             )
-            if leg_meta.get("stoploss_type") in ("POINTS", "PERCENT"):
+            if leg_meta.get("stoploss_type") in ("POINTS", "PERCENT", "MTM"):
                 gapped = candle_open <= level if position_type == "BUY" else candle_open >= level
                 exit_fill_price = gap_fill if gapped else level
             else:
