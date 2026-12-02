@@ -36,8 +36,9 @@ where it left off; pass --overwrite to rebuild them.
 
 Usage (from repo root):
     venv\\Scripts\\python.exe scripts\\preprocess_sensex.py
-    venv\\Scripts\\python.exe scripts\\preprocess_sensex.py --start 2025-01-01 --end 2025-12-31
     venv\\Scripts\\python.exe scripts\\preprocess_sensex.py --overwrite
+    #ubuntu command to run this script
+    cd /home/pradip/Documents/ind_strategy_builder && venv/bin/python scripts/preprocess_sensex.py --start 2026-11-01 --end 2026-11-30
 """
 import argparse
 import os
