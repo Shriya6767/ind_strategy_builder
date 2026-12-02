@@ -2265,11 +2265,14 @@ def _num(v) -> float:
 
 
 def _xts_time(raw) -> datetime | None:
-    """XTS order rows carry IST wall-clock strings in a few layouts."""
+    """XTS order rows carry IST wall-clock strings in a few layouts. V2 (change
+    log 1.160-1.162) is "%d-%m-%Y %H:%M:%S.%f" on every REST book and socket
+    event, tried first; the older layouts stay for rows written before it."""
     if not raw:
         return None
     s = str(raw).strip()
-    for fmt in ("%d-%m-%Y %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S.%f"):
+    for fmt in ("%d-%m-%Y %H:%M:%S.%f", "%d-%m-%Y %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
+                "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
             return datetime.strptime(s[:26], fmt).replace(tzinfo=IST)
         except ValueError:

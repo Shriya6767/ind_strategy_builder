@@ -22,9 +22,7 @@ A day whose raw parquet already exists is NEVER rewritten: it is compared
 with the download and reported as identical or different. Re-running is safe.
 
 Usage (from repo root, venv active):
-    python scripts/append_raw_data.py <folder-or-zip> [<folder-or-zip> ...] [--recursive] [--preprocess]
-
-    python scripts/append_raw_data.py C:\\Users\\me\\Downloads\\new_data --recursive --preprocess
+    cd /home/pradip/Documents/ind_strategy_builder && venv/bin/python scripts/append_raw_data.py "/home/pradip/Downloads/Sensex_Spot_1 Min Data/2026/NOV_2026" "/home/pradip/Downloads/Sensex(Futures+Options_1 Min Data/2026/NOV_2026" --recursive
 
 --recursive also looks inside sub-folders (Dropbox folder downloads nest
 them). --preprocess then runs preprocess_sensex.py for exactly the days
