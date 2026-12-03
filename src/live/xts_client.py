@@ -154,6 +154,8 @@ class XTSInteractiveClient(_BaseClient):
         super().__init__(origin, path, timeout)
         self.client_id: str | None = None
         self.is_investor_client: bool | None = None
+        self.client_codes: list[str] = []          # dealer/Pro logins: the client codes the broker maps to this login
+        self.client_id_source: str = ""            # how client_id was chosen, for the login log and the Broker page
         self.enums: dict = {}
         self._throttle = _OrderThrottle(self.ORDER_THROTTLE_RATE)
         self._in_flight = asyncio.Semaphore(self.MAX_IN_FLIGHT)
@@ -245,13 +247,24 @@ class XTSInteractiveClient(_BaseClient):
         self.set_token(result["token"], result.get("userID"))
         self.is_investor_client = bool(result.get("isInvestorClient", True))
         self.enums = result.get("enums") or {}
-        # Investor clients trade their own account: clientID = userID (this is
-        # what Symphony's own SDK sends). Dealer / Pro accounts send "*****"
-        # unless they trade a named client (dealer_client_id).
+        # Symphony: isInvestorClient false = a dealer, and the reply then lists
+        # the client codes mapped to it (clientCodes); clientID is mandatory for
+        # a dealer and must be one of those codes (reference + official SDK).
+        self.client_codes = [str(c).strip() for c in (result.get("clientCodes") or []) if str(c).strip()]
         if self.is_investor_client:
-            self.client_id = self.user_id
+            self.client_id, self.client_id_source = self.user_id, "investor login id"
+        elif dealer_client_id:
+            self.client_id, self.client_id_source = dealer_client_id, "dealer_client_id override"
+        elif len(self.client_codes) == 1:
+            self.client_id, self.client_id_source = self.client_codes[0], "the single client code mapped at login"
         else:
-            self.client_id = dealer_client_id or "*****"
+            # no usable code: the PRO placeholder keeps orders working as before, but
+            # the position book answers it empty -- the log below shows what to store
+            self.client_id, self.client_id_source = constant.PRO_CLIENT_PLACEHOLDER, (
+                "PRO placeholder (no client code mapped at login)" if not self.client_codes
+                else f"PRO placeholder ({len(self.client_codes)} client codes mapped -- store one as dealer_client_id)")
+        logger.info(f"[XTS-INTERACTIVE] login user={self.user_id} investor={self.is_investor_client} "
+                    f"clientID={self.client_id} ({self.client_id_source}); clientCodes={self.client_codes}")
         return result
 
 
@@ -334,6 +347,25 @@ class XTSInteractiveClient(_BaseClient):
         return {"clientID": self.client_id} if self.client_id else {}
 
 
+    @property
+    def book_client_id(self) -> str | None:
+        """The client code for portfolio READS. Orders may carry the PRO
+        placeholder, but the position book answers that empty, so a read uses
+        a real code: the chosen client id, else the single mapped code, else
+        the login id. The worker rebuilds adapters from the stored session
+        (token, user id, client id only), so this needs nothing persisted."""
+        if self.client_id and self.client_id != constant.PRO_CLIENT_PLACEHOLDER:
+            return self.client_id
+        if len(self.client_codes) == 1:
+            return self.client_codes[0]
+        return self.user_id
+
+
+    def _book_params(self) -> dict:
+        cid = self.book_client_id
+        return {"clientID": cid} if cid else {}
+
+
     async def order_book(self) -> list[dict]:
         return await self._request("GET", "/orders", params=self._client_params()) or []
 
@@ -348,7 +380,7 @@ class XTSInteractiveClient(_BaseClient):
 
 
     async def positions(self, day_or_net: str = "DayWise") -> list[dict]:
-        params = {"dayOrNet": day_or_net, **self._client_params()}
+        params = {"dayOrNet": day_or_net, **self._book_params()}
         result = await self._request("GET", "/portfolio/positions", params=params)
         if isinstance(result, dict):
             return result.get("positionList") or []

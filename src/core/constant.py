@@ -74,6 +74,7 @@ RETRY_DELAY = 0.2
 WARM_CONNECTIONS = 4            # connections opened at login and kept alive for order bursts
 KEEPALIVE_EVERY = 20.0          # seconds between keep-alive pings (servers drop idle connections after ~60 s)
 POLL_AFTER_SECONDS = 3.0        # order socket silent this long -> poll the order book
+PRO_CLIENT_PLACEHOLDER = "*****"   # XTS gateway shorthand for a dealer's own PRO book; undocumented, and the position book answers it EMPTY
 SESSION_DEAD_MARKERS = ("session has been expired", "session expired", "invalid token", "token/authorization",
                         "wrong instance", "not logged in")
 FEED_RELOGIN_EVERY_SECS = 60    # a kicked market-data session logs in again at most this often

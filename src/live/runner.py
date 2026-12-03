@@ -2027,22 +2027,13 @@ class DeploymentRunner:
             self._event(f"Broker position check ({where}) failed: {e}", "warn")
             return
         products = {self._ls(l.leg_number).product for l in open_legs}     # legs may override the product
-        net: dict[int, float] = {}
-        raw_rows: dict[int, str] = {}                 # what the broker literally sent, for the mismatch events
-        for p in positions or []:
-            try:
-                # Symphony's docs say ExchangeInstrumentID; brokers also send ExchangeInstrumentId
-                iid = int(p.get("ExchangeInstrumentID") or p.get("ExchangeInstrumentId"))
-            except (TypeError, ValueError):
-                continue
-            if str(p.get("ProductType") or "").upper() not in products:
-                continue
-            buy, sell = _num(p.get("OpenBuyQuantity")), _num(p.get("OpenSellQuantity"))
-            net[iid] = net.get(iid, 0.0) + ((buy - sell) if (buy or sell) else _num(p.get("Quantity")))
-            raw_rows[iid] = (f"OpenBuy {p.get('OpenBuyQuantity')} OpenSell {p.get('OpenSellQuantity')} "
-                             f"Quantity {p.get('Quantity')} {p.get('ProductType')} updated {p.get('LastUpdateDateTime') or '?'}")
+        net, raw_rows, rows_total, other_products, unparseable = _position_book_net(positions, products)
         now = now_ist()
         acct = self.dep.get("broker_account_id")
+        absent_warned = getattr(self, "_absent_warned", None)
+        if absent_warned is None:
+            absent_warned = self._absent_warned = {}       # instrument -> last absence reason reported
+        warned_now: set[int] = set()
         for leg in open_legs:
             # a fill needs a moment to reach the position book: never judge a fresh leg
             if leg.entry_ts and (now - leg.entry_ts).total_seconds() < self.RECONCILE_GRACE_SECS:
@@ -2051,11 +2042,31 @@ class DeploymentRunner:
                 continue
             iid = leg.contract.instrument_id
             if iid not in net:
-                # ABSENCE IS NOT PROOF. The book does not list this contract at all (a query
-                # or naming problem, or an expired/settled row): say so, never close on it.
-                self._event(f"Leg {leg.leg_number}: {leg.contract.symbol} is not listed in the broker's position book "
-                            f"({where}) -- cannot confirm the position; leg left open, check the broker terminal", "warn")
+                # ABSENCE IS NOT PROOF: never close on it. But say WHY the book has no usable row,
+                # once per contract per check and only when the reason changes, not every minute.
+                if iid in warned_now:
+                    continue
+                warned_now.add(iid)
+                book_id = getattr(self.broker, "book_client_id", None)
+                if rows_total == 0:
+                    why = (f"the broker returned an EMPTY position book for clientID {book_id!r} -- a dealer/Pro "
+                           f"login must query with one of the client codes it maps (see clientCodes at login)")
+                elif iid in other_products:
+                    why = (f"the book lists this contract only under product {sorted(other_products[iid])}, "
+                           f"the leg expects {self._ls(leg.leg_number).product}")
+                else:
+                    why = (f"the book has {rows_total} row(s), none for this contract"
+                           f"{f' ({unparseable} without a readable instrument id)' if unparseable else ''}")
+                legs_here = sorted(l.leg_number for l in open_legs if l.contract and l.contract.instrument_id == iid)
+                msg = (f"Leg(s) {', '.join(map(str, legs_here))}: {leg.contract.symbol} is not listed in the broker's "
+                       f"position book ({where}): {why}; leg(s) left open, check the broker terminal")
+                if absent_warned.get(iid) != why:
+                    absent_warned[iid] = why
+                    self._event(msg, "warn")
+                else:
+                    logger.debug(f"[RUN {self.id}] {msg} (unchanged)")
                 continue
+            absent_warned.pop(iid, None)                    # listed again: a later absence is reported afresh
             have = net[iid]
             # the broker nets the whole ACCOUNT: add what every other deployment on this account
             # holds in the same contract, else their offsetting legs read as "ours was closed"
@@ -2262,6 +2273,46 @@ def _num(v) -> float:
         return float(str(v).replace(",", "")) if v not in (None, "", "NaN") else 0.0
     except (TypeError, ValueError):
         return 0.0
+
+
+def _position_book_net(positions, products: set[str]):
+    """Net units per instrument from the broker's position book, for the legs'
+    products. -> (net, raw_rows, rows_total, other_products, unparseable).
+    A dealer/Pro book carries a ParentLevel row whose quantities can be zero
+    while the real numbers sit in its childPositions: the parent's own
+    OpenBuy/OpenSell/Quantity are used when any is non-zero, else the children
+    are summed (never both, so nothing is counted twice). Rows the legs cannot
+    match are remembered by reason so an absence can name its cause."""
+    net: dict[int, float] = {}
+    raw_rows: dict[int, str] = {}
+    other_products: dict[int, set[str]] = {}
+    rows_total = unparseable = 0
+
+    def units(p: dict) -> float:
+        buy, sell = _num(p.get("OpenBuyQuantity")), _num(p.get("OpenSellQuantity"))
+        return (buy - sell) if (buy or sell) else _num(p.get("Quantity"))
+
+    for p in positions or []:
+        rows_total += 1
+        try:
+            # Symphony's reference spells it ExchangeInstrumentId; the V2 sockets ExchangeInstrumentID
+            iid = int(p.get("ExchangeInstrumentID") or p.get("ExchangeInstrumentId"))
+        except (TypeError, ValueError):
+            unparseable += 1
+            continue
+        product = str(p.get("ProductType") or "").upper()
+        if product not in products:
+            other_products.setdefault(iid, set()).add(product or "?")
+            continue
+        qty = units(p)
+        children = p.get("childPositions") or []
+        if not qty and children:
+            qty = sum(units(c) for c in children if isinstance(c, dict))
+        net[iid] = net.get(iid, 0.0) + qty
+        raw_rows[iid] = (f"OpenBuy {p.get('OpenBuyQuantity')} OpenSell {p.get('OpenSellQuantity')} "
+                         f"Quantity {p.get('Quantity')} {p.get('ProductType')}"
+                         f"{f' children {len(children)}' if children else ''} updated {p.get('LastUpdateDateTime') or '?'}")
+    return net, raw_rows, rows_total, other_products, unparseable
 
 
 def _xts_time(raw) -> datetime | None:

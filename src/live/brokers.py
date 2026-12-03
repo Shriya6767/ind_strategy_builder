@@ -147,6 +147,11 @@ class XTSBroker(Broker):
         self.session_lost = False
         self.on_session_lost: Callable[[], Any] | None = None   # engine hook: invalidate the stored session
 
+    @property
+    def book_client_id(self) -> str | None:
+        """The client code the position book is queried with (never the PRO placeholder)."""
+        return self.client.book_client_id
+
     SESSION_DEAD_MARKERS = constant.SESSION_DEAD_MARKERS
 
     def _check_session(self, e: Exception):
