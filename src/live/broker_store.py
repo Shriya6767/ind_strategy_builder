@@ -314,8 +314,16 @@ class BrokerAccountService:
             broker_account_id, token=client.token, xts_user_id=client.user_id, client_id=client.client_id,
             is_investor=client.is_investor_client, interactive_path=path, error=None, origin=origin,
             order_types=BrokerAccountService._bsefo_order_types(client.enums))
-        logger.info(f"[BROKER] login ok account={broker_account_id} user={user_id} xts_user={client.user_id}")
-        return BrokerAccountService.get_public(broker_account_id, user_id)
+        logger.info(f"[BROKER] login ok account={broker_account_id} user={user_id} xts_user={client.user_id} "
+                    f"clientID={client.client_id} ({client.client_id_source}) clientCodes={client.client_codes}")
+        view = BrokerAccountService.get_public(broker_account_id, user_id)
+        if view is not None:
+            # not persisted (no schema change): the codes the broker maps to this login,
+            # shown on the login response so the right dealer_client_id can be stored
+            view["session"]["client_codes"] = client.client_codes
+            view["session"]["client_id_source"] = client.client_id_source
+            view["session"]["book_client_id"] = client.book_client_id
+        return view
 
 
     @staticmethod
