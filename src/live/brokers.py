@@ -136,11 +136,13 @@ class XTSBroker(Broker):
     mode = "live"
     POLL_AFTER_SECONDS = constant.POLL_AFTER_SECONDS
 
-    def __init__(self, origin: str, path: str, token: str, user_id: str, client_id: str | None):
+    def __init__(self, origin: str, path: str, token: str, user_id: str, client_id: str | None,
+                 book_client_id: str | None = None):
         super().__init__()
         self.client = XTSInteractiveClient(origin, path)
         self.client.set_token(token, user_id)
-        self.client.client_id = client_id or user_id
+        self.client.client_id = client_id or user_id          # the id sent on ORDERS
+        self.client.book_client_id_override = book_client_id   # the mapped code for the position book (worker side)
         self.client_id = self.client.client_id
         self.stream: XTSInteractiveStream | None = None
         self._last_event = 0.0

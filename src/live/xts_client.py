@@ -155,7 +155,9 @@ class XTSInteractiveClient(_BaseClient):
         self.client_id: str | None = None
         self.is_investor_client: bool | None = None
         self.client_codes: list[str] = []          # dealer/Pro logins: the client codes the broker maps to this login
-        self.client_id_source: str = ""            # how client_id was chosen, for the login log and the Broker page
+        self.mapped_client_id: str | None = None   # the one code to READ the book with (override, else the single mapped code)
+        self.book_client_id_override: str | None = None   # the worker sets it from the stored session (it never logs in)
+        self.client_id_source: str = ""            # how the ORDER client id was chosen, for the login log and the Broker page
         self.enums: dict = {}
         self._throttle = _OrderThrottle(self.ORDER_THROTTLE_RATE)
         self._in_flight = asyncio.Semaphore(self.MAX_IN_FLIGHT)
@@ -251,20 +253,21 @@ class XTSInteractiveClient(_BaseClient):
         # the client codes mapped to it (clientCodes); clientID is mandatory for
         # a dealer and must be one of those codes (reference + official SDK).
         self.client_codes = [str(c).strip() for c in (result.get("clientCodes") or []) if str(c).strip()]
+        # Two ids, verified live 2026-12-03. ORDERS: a Pro client's own orders are PRO
+        # orders = the "*****" placeholder; its mapped code on an order is rejected
+        # ("Client PRO200 is Pro Client, CLI Order is not allowed for Pro Client"), so
+        # a code goes on orders only when dealer_client_id names a client to trade FOR.
+        # BOOK (positions): the placeholder answers EMPTY, so reads use the mapped code.
+        self.mapped_client_id = dealer_client_id or (self.client_codes[0] if len(self.client_codes) == 1 else None)
         if self.is_investor_client:
             self.client_id, self.client_id_source = self.user_id, "investor login id"
         elif dealer_client_id:
-            self.client_id, self.client_id_source = dealer_client_id, "dealer_client_id override"
-        elif len(self.client_codes) == 1:
-            self.client_id, self.client_id_source = self.client_codes[0], "the single client code mapped at login"
+            self.client_id, self.client_id_source = dealer_client_id, "dealer_client_id override (CLI order for that client)"
         else:
-            # no usable code: the PRO placeholder keeps orders working as before, but
-            # the position book answers it empty -- the log below shows what to store
-            self.client_id, self.client_id_source = constant.PRO_CLIENT_PLACEHOLDER, (
-                "PRO placeholder (no client code mapped at login)" if not self.client_codes
-                else f"PRO placeholder ({len(self.client_codes)} client codes mapped -- store one as dealer_client_id)")
+            self.client_id, self.client_id_source = constant.PRO_CLIENT_PLACEHOLDER, "PRO order placeholder (own book)"
         logger.info(f"[XTS-INTERACTIVE] login user={self.user_id} investor={self.is_investor_client} "
-                    f"clientID={self.client_id} ({self.client_id_source}); clientCodes={self.client_codes}")
+                    f"orders clientID={self.client_id} ({self.client_id_source}); book clientID={self.book_client_id}; "
+                    f"clientCodes={self.client_codes}")
         return result
 
 
@@ -354,10 +357,12 @@ class XTSInteractiveClient(_BaseClient):
         a real code: the chosen client id, else the single mapped code, else
         the login id. The worker rebuilds adapters from the stored session
         (token, user id, client id only), so this needs nothing persisted."""
+        if self.book_client_id_override and self.book_client_id_override != constant.PRO_CLIENT_PLACEHOLDER:
+            return self.book_client_id_override
+        if self.mapped_client_id:
+            return self.mapped_client_id
         if self.client_id and self.client_id != constant.PRO_CLIENT_PLACEHOLDER:
             return self.client_id
-        if len(self.client_codes) == 1:
-            return self.client_codes[0]
         return self.user_id
 
 
