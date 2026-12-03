@@ -14,6 +14,7 @@ running / paused in the DB, then run three background loops:
 from src.core.modules import asyncio, time, orjson, datetime, date, timedelta, WebSocket, Optional
 from src.core import config
 from src.core.logger import get_logger
+from src.core.constant import PRO_CLIENT_PLACEHOLDER
 from src.live import deployment_store as store
 from src.live.deployment_store import DbWriter
 from src.live.feed import TickStore, XTSMarketFeed, Key
@@ -124,8 +125,22 @@ class LiveEngine:
             return cached
         if cached is not None:
             await cached.close()
-        broker = XTSBroker(sess["origin"], sess["interactive_path"], sess["token"],
-                           sess.get("xts_user_id") or sess.get("client_id"), sess.get("client_id"))
+        # ORDERS: an investor sends its login id, a Pro login the PRO placeholder, a dealer
+        # trading a named client that client's code (dealer_client_id) -- derived here, so a
+        # worker restart picks the rule up without a new broker login. BOOK: the session row
+        # holds the mapped code (e.g. PRO200) since 2026-12-03; an older row holding the
+        # placeholder gives no book id and the client falls back to the login id.
+        xts_user = sess.get("xts_user_id") or sess.get("client_id")
+        stored = sess.get("client_id")
+        if sess.get("is_investor_client") is None:
+            order_cid = stored                                   # pre-flag row: keep what was stored
+        elif sess.get("dealer_client_id"):
+            order_cid = sess["dealer_client_id"]
+        else:
+            order_cid = xts_user if sess["is_investor_client"] else PRO_CLIENT_PLACEHOLDER
+        book_cid = stored if stored and stored != PRO_CLIENT_PLACEHOLDER else None
+        broker = XTSBroker(sess["origin"], sess["interactive_path"], sess["token"], xts_user, order_cid,
+                           book_client_id=book_cid)
         # StopLimit support as reported at login: False disables broker-side SL-L orders
         # for this account (stops stay in software); unknown -> try and fall back on rejection
         listed = (sess.get("order_types") or "").lower()

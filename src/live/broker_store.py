@@ -230,8 +230,11 @@ class BrokerAccountService:
             "order_types": row.get("order_types"),      # BSEFO order types the broker enables (from the login reply)
             # the XTS login id (used for the order socket); differs from client_id on dealer accounts
             "xts_user_id": row.get("interactive_user_id") or row.get("client_id"),
+            # since 2026-12-03 the MAPPED client code (the position book's id, e.g. PRO200);
+            # the id sent on ORDERS is derived from is_investor_client + dealer_client_id
             "client_id": row.get("client_id"),
             "is_investor_client": row.get("is_investor_client"),
+            "dealer_client_id": row.get("dealer_client_id"),
             "expires_at": row["expires_at"],
         }
 
@@ -310,19 +313,22 @@ class BrokerAccountService:
             BrokerAccountService._save_session(broker_account_id, token=None, xts_user_id=None, client_id=None,
                                                is_investor=None, interactive_path=None, error=str(e))
             raise
+        # broker_session.client_id holds the MAPPED code (the position book's id, e.g. PRO200);
+        # the worker derives the ORDER id from is_investor_client + dealer_client_id (engine)
         BrokerAccountService._save_session(
-            broker_account_id, token=client.token, xts_user_id=client.user_id, client_id=client.client_id,
+            broker_account_id, token=client.token, xts_user_id=client.user_id, client_id=client.book_client_id,
             is_investor=client.is_investor_client, interactive_path=path, error=None, origin=origin,
             order_types=BrokerAccountService._bsefo_order_types(client.enums))
         logger.info(f"[BROKER] login ok account={broker_account_id} user={user_id} xts_user={client.user_id} "
-                    f"clientID={client.client_id} ({client.client_id_source}) clientCodes={client.client_codes}")
+                    f"orders clientID={client.client_id} ({client.client_id_source}) book clientID={client.book_client_id} "
+                    f"clientCodes={client.client_codes}")
         view = BrokerAccountService.get_public(broker_account_id, user_id)
         if view is not None:
-            # not persisted (no schema change): the codes the broker maps to this login,
-            # shown on the login response so the right dealer_client_id can be stored
-            view["session"]["client_codes"] = client.client_codes
-            view["session"]["client_id_source"] = client.client_id_source
+            # the login reply's mapped codes are not persisted (no schema change): shown here
+            view["session"]["order_client_id"] = client.client_id
             view["session"]["book_client_id"] = client.book_client_id
+            view["session"]["client_id_source"] = client.client_id_source
+            view["session"]["client_codes"] = client.client_codes
         return view
 
 
