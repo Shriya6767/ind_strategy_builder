@@ -25,6 +25,11 @@ logger = get_logger(__name__)
 
 router = APIRouter()
 
+def _no_data_message() -> str:
+    avail = DataStore.loaded_range
+    return "No market data for the requested dates" + (f" (available: {avail[0]} to {avail[1]})." if avail else ".")
+
+
 def _auth_result(result: dict):
     if not result.get("status"):
         raise HTTPException(status_code=result.get("http_status", 400),
@@ -119,8 +124,12 @@ def run_backtest(request: dict, user=Depends(get_current_user)):
         })
     except DataRangeError as e:
         raise HTTPException(status_code=400, detail={"status_code": 400, "message": str(e)})
+    except FileNotFoundError:
+        raise HTTPException(status_code=400, detail={"status_code": 400, "message": _no_data_message()})
     except NotOwnerError as e:
         raise HTTPException(status_code=404, detail={"status_code": 404, "message": str(e)})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"status_code": 400, "message": str(e)})
     except Exception as e:
         logger.exception(f"Unexpected error in run_backtest: {e}")
         raise HTTPException(status_code=500, detail={"status_code": 500, "message": "Failed to start backtest."})
@@ -384,8 +393,10 @@ def run_portfolio_backtest(request: dict, user=Depends(get_current_user)):
     try:
         portfolio_service = PortfolioBacktestService()
         return ORJSONResponse(portfolio_service.run_portfolio(request, user["user_id"]))
-    except ValueError as e:
+    except (ValueError, NotImplementedError) as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError:
+        raise HTTPException(status_code=400, detail=_no_data_message())
     except RuntimeError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
