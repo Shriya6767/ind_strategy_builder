@@ -47,13 +47,14 @@ STALE_WARN_EVERY_SECS = 30      # at most one such log line per leg per this int
 RECONCILE_EVERY_SECS = 60       # live mode: compare open legs with the broker's position book this often
 RECONCILE_GRACE_SECS = 20       # a leg filled less than this long ago is not judged against the position book
 PREDECESSOR_POLL_SECS = 5       # how often a successor deployment checks whether the older one has exited
+RESTORE_WAIT_SECS = 6           # a command on a deployment being restored waits this long for its legs to load
 CHASE_STEP_SECS = 2             # how often an unfilled limit is re-priced while chasing
 WAIT_SAVE_EVERY_SECS = 5        # range high/low progress is written at most this often per leg
 SL_REFRESH_EVERY_SECS = 30      # safety-net poll of a resting SL-L order when the order socket is quiet
 EXIT_RETRY_BASE_SECS = 5        # first automatic retry after a rejected / unfilled exit; doubles each time ...
 EXIT_RETRY_MAX_SECS = 60        # ... up to this cap
 EXIT_RETRY_TRANSIENT_SECS = 5   # fixed cadence while the broker rejects for a connectivity fault (see below)
-TRANSIENT_BROKER_MARKERS = ("not connected", "adapter", "could not reach", "no reply")
+TRANSIENT_BROKER_MARKERS = ("not connected", "adapter", "could not reach", "no reply", "broker session ended")
 
 TICK = 0.05
 VALID_DAYS = ("M", "T", "W", "Th", "F", "Sa", "Su")
@@ -65,14 +66,21 @@ MARKETDATA_PATH = "/apibinarymarketdata"
 SEG_NAME = {11: "BSECM", 12: "BSEFO", 1: "NSECM", 2: "NSEFO", 3: "NSECD", 13: "BSECD"}
 ORDER_OPEN_STATES = ("New", "Open", "PendingNew", "Replaced", "PartiallyFilled", "PendingReplace", "PendingCancel")
 ORDER_TERMINAL_STATES = ("Filled", "Cancelled", "Rejected")
-# Order-call throttle (calls/second). The XTS doc's rate-limit table says 10/s for
-# place+modify+cancel combined, but this is OFF (0) until a real 429 is observed from the broker.
-ORDER_THROTTLE_RATE = 0
+# XTS Interactive rate-limit table (developers.symphonyfintech.in/doc/interactive): place + modify +
+# cancel share 10 requests/second; the read endpoints (profile, balance, order book, trade book,
+# positions, holdings) allow 1 request/second EACH. Exceeding a limit returns HTTP 429.
+ORDER_THROTTLE_RATE = 10
+GET_MIN_INTERVAL = 1.0          # seconds between two calls of the same read endpoint
 MAX_IN_FLIGHT = 8               # order calls in flight at once (a 50-leg strategy streams, it does not burst)
 CONNECT_RETRIES = 3             # attempts when the TCP connect fails (nothing was sent yet)
 RETRY_DELAY = 0.2
-WARM_CONNECTIONS = 4            # connections opened at login and kept alive for order bursts
+WARM_CONNECTIONS = 1            # one keep-alive ping at a time: /user/profile allows 1 request/second
 KEEPALIVE_EVERY = 20.0          # seconds between keep-alive pings (servers drop idle connections after ~60 s)
+KEEPALIVE_EXPIRY = 30.0         # the client closes a connection idle this long itself, before the server does
+SESSION_LOST_ERROR = "broker session ended -- log in again on the Broker Setup page"
+ENTRY_UNRESOLVED_ERROR = "entry unresolved across restart"     # a leg found 'entering' with no filled order at restore
+LOGIN_DEDUPE_SECS = 10          # a second login call inside this window reuses the session (one session per app key)
+NOT_RESTARTED_REASON = "not restarted before exit time -- position still open at the broker"
 POLL_AFTER_SECONDS = 3.0        # order socket silent this long -> poll the order book
 PRO_CLIENT_PLACEHOLDER = "*****"   # XTS gateway shorthand for a dealer's own PRO book; undocumented, and the position book answers it EMPTY
 SESSION_DEAD_MARKERS = ("session has been expired", "session expired", "invalid token", "token/authorization",

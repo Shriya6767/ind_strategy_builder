@@ -391,7 +391,11 @@ class LiveTradeService:
 
     @staticmethod
     def archive(user_id: int, deployment_id: int, archived: bool = True) -> bool:
-        return store.archive_deployment(deployment_id, user_id, archived)
+        done = store.archive_deployment(deployment_id, user_id, archived)
+        if done and archived:
+            # the worker still holds the finished runner: drop it so the live snapshot stops re-adding the row
+            LiveTradeService.forward(f"/internal/deployments/{deployment_id}/archive", timeout=3.0)
+        return done
 
 
 def _jsonable(row: dict) -> dict:
