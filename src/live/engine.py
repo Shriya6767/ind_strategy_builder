@@ -14,7 +14,7 @@ running / paused in the DB, then run three background loops:
 from src.core.modules import asyncio, time, orjson, datetime, date, timedelta, WebSocket, Optional
 from src.core import config
 from src.core.logger import get_logger
-from src.core.constant import PRO_CLIENT_PLACEHOLDER
+from src.core.constant import PRO_CLIENT_PLACEHOLDER, RESTORE_WAIT_SECS, RESTART_REASON
 from src.live import deployment_store as store
 from src.live.deployment_store import DbWriter
 from src.live.feed import TickStore, XTSMarketFeed, Key
@@ -27,6 +27,13 @@ from src.live.xts_client import SEG_BSECM, XTSError, MARKETDATA_PATH
 from src.live.timeutil import today_ist, now_ist, parse_hms, secs_now
 
 logger = get_logger(__name__)
+
+
+def _needs_restore(dep: dict) -> bool:
+    """Only a deployment still waiting for its FIRST entry starts fresh. A hold whose restart
+    is scheduled ("restart scheduled at ...") is `scheduled` too but already has a position:
+    it must be restored, never entered again."""
+    return dep["status"] != "scheduled" or str(dep.get("status_reason") or "").startswith(RESTART_REASON)
 
 
 def _restart_at(body: dict | None) -> int | None:
@@ -152,6 +159,9 @@ class LiveEngine:
         # holds) must exit through TODAY's token, not yesterday's
         for r in self.runners.values():
             if r.active and r.dep.get("broker_account_id") == acct and r.mode == "live":
+                if getattr(r.broker, "session_lost", False):
+                    r._event("Broker login received -- orders are enabled again"
+                             + ("; click Resume to retry the failed leg(s)" if r.halted else ""))
                 r.broker = broker
         return broker
 
@@ -166,6 +176,8 @@ class LiveEngine:
                 raise LookupError("Deployment not found")
             if dep["status"] in TERMINAL_STATUSES and not store.is_resumable(dep):
                 raise ValueError(f"Deployment is {dep['status']}")
+            if self._expired(dep):
+                raise ValueError(f"Deployment's exit date {dep['exit_date']} has passed -- it was closed")
             try:
                 feed = await self.feed_for(dep.get("broker_account_id"))
                 broker = await self.broker_for(dep)
@@ -188,16 +200,38 @@ class LiveEngine:
             return runner.snapshot()
 
 
+    def _expired(self, dep: dict) -> bool:
+        """A deployment whose exit date passed while no runner could run it (no broker login
+        on its days) is closed in the database instead of being restored day after day."""
+        if not dep.get("exit_date") or dep["exit_date"] >= today_ist():
+            return False
+        status = store.expire_deployment(dep["deployment_id"])
+        logger.warning(f"[ENGINE] deployment {dep['deployment_id']} ({dep['status']}): exit date {dep['exit_date']} "
+                       f"passed with no runner -- closed as {status}")
+        return True
+
+
     async def command(self, deployment_id: int, cmd: str, body: dict | None = None) -> dict:
         if cmd == "activate":
             return await self.activate(deployment_id)
         runner = self.runners.get(deployment_id)
+        if cmd == "archive":
+            # an archived deployment leaves the live snapshot too (finished runners stay in memory until 16:00)
+            if runner is not None and not runner.active:
+                self.runners.pop(deployment_id, None)
+                self._dirty.add(runner.user_id)
+            return {"deployment_id": deployment_id}
         if runner is None:
             dep = store.get_deployment(deployment_id)
             if not dep:
                 raise LookupError("Deployment not found")
             if dep["status"] in ("scheduled", "running", "paused") or store.is_resumable(dep):
                 runner = self.runners.get((await self.activate(deployment_id, restore=True))["deployment_id"])
+                try:
+                    # the command must act on the restored legs, not on an empty runner
+                    await asyncio.wait_for(runner._restored.wait(), RESTORE_WAIT_SECS)
+                except asyncio.TimeoutError:
+                    raise ValueError("Deployment is still being restored -- try again in a few seconds")
             else:
                 raise ValueError(f"Deployment is {dep['status']}")
         if cmd == "pause":
@@ -271,8 +305,10 @@ class LiveEngine:
     async def _restore_active(self):
         rows = store.list_active_deployments()
         for dep in rows:
+            if self._expired(dep):
+                continue
             try:
-                await self.activate(dep["deployment_id"], restore=dep["status"] != "scheduled")
+                await self.activate(dep["deployment_id"], restore=_needs_restore(dep))
                 logger.info(f"[ENGINE] restored deployment {dep['deployment_id']} ({dep['status']})")
             except Exception as e:
                 logger.error(f"[ENGINE] could not restore deployment {dep['deployment_id']}: {e}")
@@ -286,20 +322,29 @@ class LiveEngine:
         if sess and sess["token"] == token:
             self.db.submit(BrokerAccountService.invalidate_session, acct, "session rejected by the broker -- log in again")
             logger.warning(f"[ENGINE] broker account {acct}: session rejected by the broker -- waiting for a new login")
+            for r in self.runners.values():
+                if r.active and r.mode == "live" and r.dep.get("broker_account_id") == acct:
+                    r._event("Broker session ended by the broker -- no order can be sent until you log in again "
+                             "on the Broker Setup page", "error")
 
     async def _refresh_brokers(self):
         """A broker login on the API side issues a new token: rebuild that
-        account's adapter (order socket) now, not at the next activation."""
-        for acct, b in list(self.brokers.items()):
+        account's adapter (order socket) now, not at the next activation. Accounts whose
+        adapter was dropped are covered too, as long as a live deployment still runs on them."""
+        held = {r.dep.get("broker_account_id") for r in self.runners.values() if r.active and r.mode == "live"}
+        for acct in set(self.brokers) | (held - {None}):
+            b = self.brokers.get(acct)
             sess = BrokerAccountService.get_session(acct)
             if sess is None:
+                if b is None:
+                    continue
                 # logged out (or expired): drop the adapter so no socket or order uses the dead token;
                 # runners still holding it skip their periodic position check until the next login
                 b.session_lost = True
                 self.brokers.pop(acct, None)
                 await b.close()
                 logger.info(f"[ENGINE] broker account {acct}: session gone -- adapter dropped until the next login")
-            elif sess["token"] != b.client.token or b.session_lost:
+            elif b is None or sess["token"] != b.client.token or b.session_lost:
                 try:
                     await self.broker_for({"mode": "live", "broker_account_id": acct, "settings": {}})
                     logger.info(f"[ENGINE] broker account {acct}: adapter rebuilt on the new login")
@@ -322,9 +367,9 @@ class LiveEngine:
                 await self._refresh_feeds()
                 await self._refresh_brokers()
                 for dep in store.list_active_deployments():
-                    if dep["deployment_id"] not in self.runners:
+                    if dep["deployment_id"] not in self.runners and not self._expired(dep):
                         try:
-                            await self.activate(dep["deployment_id"], restore=dep["status"] != "scheduled")
+                            await self.activate(dep["deployment_id"], restore=_needs_restore(dep))
                         except Exception as e:
                             if dep["deployment_id"] not in self._waiting_broker:
                                 logger.error(f"[ENGINE] scan: deployment {dep['deployment_id']} failed to start: {e}")

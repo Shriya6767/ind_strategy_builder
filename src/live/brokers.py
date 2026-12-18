@@ -12,7 +12,7 @@ from src.core.modules import asyncio, time, dataclasses, Optional, Callable, Any
 from src.core.logger import get_logger
 from src.core import constant
 from src.live.xts_client import (
-    XTSInteractiveClient, XTSInteractiveStream, XTSError, ORDER_TERMINAL_STATES,
+    XTSInteractiveClient, XTSInteractiveStream, XTSError, XTSTransportError, ORDER_TERMINAL_STATES,
 )
 from src.live.feed import TickStore, Key
 from src.live.execution import apply_slippage
@@ -198,7 +198,13 @@ class XTSBroker(Broker):
     def build_order(self, **kw) -> dict:
         return self.client.build_order(**kw)
 
+    def _require_session(self):
+        """The broker ended this session: no order call can succeed until the user logs in again."""
+        if self.session_lost:
+            raise XTSTransportError(constant.SESSION_LOST_ERROR, "connect", "SessionLost")
+
     async def place(self, payload: dict) -> str:
+        self._require_session()
         try:
             return await self.client.place_order(payload)
         except XTSError as e:
@@ -206,6 +212,7 @@ class XTSBroker(Broker):
             raise
 
     async def cancel(self, app_order_id: str, tag: str = "") -> None:
+        self._require_session()
         try:
             await self.client.cancel_order(app_order_id, tag)
         except XTSError as e:
@@ -214,6 +221,7 @@ class XTSBroker(Broker):
 
     async def modify(self, app_order_id: str, payload: dict, *, order_type: str, limit_price: float,
                      stop_price: float = 0.0) -> str:
+        self._require_session()
         try:
             out = await self.client.modify_order(
                 app_order_id, quantity=payload["orderQuantity"], limit_price=limit_price, order_type=order_type,

@@ -10,7 +10,7 @@ from src.core.modules import RealDictCursor, Json, threading, queue, orjson, dat
 from src.core.config import Database
 from src.core.logger import get_logger
 from src.live.timeutil import now_ist, to_naive_ist
-from src.core.constant import ACTIVE_STATUSES, RESUME_HINT
+from src.core.constant import ACTIVE_STATUSES, RESUME_HINT, OPEN_STATUSES, PENDING_STATUSES, NOT_RESTARTED_REASON
 
 logger = get_logger(__name__)
 
@@ -166,6 +166,26 @@ def update_deployment_status(deployment_id: int, status: str, reason: str | None
         cur.execute("UPDATE live_deployment SET status = %s, status_reason = %s, updated_at = NOW() WHERE deployment_id = %s",
                     (status, reason, deployment_id))
     _run(q)
+
+
+def expire_deployment(deployment_id: int) -> str:
+    """Close a deployment whose exit date passed while no runner could run it (no broker
+    login on its days): open legs are handed over as `manual` (the position may still be at
+    the broker), legs that never entered are skipped, pending waits are cancelled. -> status."""
+    def q(cur):
+        cur.execute("UPDATE live_leg SET status = 'manual', exit_reason = 'manual' WHERE deployment_id = %s AND status IN %s",
+                    (deployment_id, OPEN_STATUSES))
+        held = cur.rowcount
+        cur.execute("UPDATE live_leg SET status = 'skipped', error = 'exit date passed before entry' "
+                    "WHERE deployment_id = %s AND status IN %s", (deployment_id, PENDING_STATUSES))
+        cur.execute("UPDATE live_wait SET status = 'cancelled' WHERE deployment_id = %s AND status = 'waiting'", (deployment_id,))
+        status, reason = ("error", NOT_RESTARTED_REASON) if held else ("completed", "exit date passed before the strategy could run")
+        cur.execute("UPDATE live_deployment SET status = %s, status_reason = %s, updated_at = NOW() WHERE deployment_id = %s",
+                    (status, reason, deployment_id))
+        cur.execute("INSERT INTO live_event (deployment_id, level, message) VALUES (%s, 'warn', %s)",
+                    (deployment_id, f"Deployment {status} ({reason}) -- closed without a runner"))
+        return status
+    return _run(q)
 
 
 def set_realised_pnl(deployment_id: int, pnl: float) -> None:

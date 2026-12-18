@@ -5,14 +5,14 @@ The API process only ever logs into the INTERACTIVE API here. Market data
 sessions belong to the worker (Symphony allows one session per market data
 app key, so a second login from the API would kick the worker's feed).
 """
-from src.core.modules import RealDictCursor, datetime, timedelta
+from src.core.modules import RealDictCursor, datetime, timedelta, asyncio
 from urllib.parse import urlparse
 from src.core.config import Database, LIVE_SESSION_RESET_TIME, LIVE_COLO_CONNECTION_URL, LIVE_COLO_HOST_LOOKUP_URL
 from src.core.logger import get_logger
 from src.live import crypto
 from src.live.xts_client import XTSInteractiveClient, XTSError, MARKETDATA_PATH
 from src.live.timeutil import now_ist, to_naive_ist, parse_hms
-from src.core.constant import HOST_LOOKUP_DEFAULT_PASSWORD
+from src.core.constant import HOST_LOOKUP_DEFAULT_PASSWORD, LOGIN_DEDUPE_SECS
 
 logger = get_logger(__name__)
 
@@ -284,8 +284,27 @@ class BrokerAccountService:
         except Exception:
             return None
 
+    _login_locks: dict = {}
+
     @staticmethod
     async def login(broker_account_id: int, user_id: int) -> dict:
+        """One broker login per click. XTS keeps ONE session per app key, so a second login
+        call replaces the session the first one created: a repeat inside LOGIN_DEDUPE_SECS
+        returns the session just stored instead of logging in again."""
+        lock = BrokerAccountService._login_locks.setdefault(broker_account_id, asyncio.Lock())
+        async with lock:
+            view = BrokerAccountService.get_public(broker_account_id, user_id)
+            sess = (view or {}).get("session") or {}
+            if sess.get("logged_in") and sess.get("logged_in_at"):
+                age = (to_naive_ist(now_ist()) - datetime.fromisoformat(sess["logged_in_at"])).total_seconds()
+                if 0 <= age < LOGIN_DEDUPE_SECS:
+                    logger.warning(f"[BROKER] duplicate login request account={broker_account_id} user={user_id} "
+                                   f"{age:.1f}s after the last login -- session reused, no second broker login")
+                    return view
+            return await BrokerAccountService._login(broker_account_id, user_id)
+
+    @staticmethod
+    async def _login(broker_account_id: int, user_id: int) -> dict:
         creds = BrokerAccountService.get_credentials(broker_account_id, user_id)
         if not creds:
             raise LookupError("Broker account not found")

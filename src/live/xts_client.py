@@ -94,14 +94,15 @@ class _BaseClient:
         self.base_url = self.origin + self.path
         self.token: str | None = None
         self.user_id: str | None = None
-        # Warm keep-alive pool: connections stay open for 2 minutes of idleness
-        # (httpx's default 5 s would make every order after a pause pay a new
-        # TCP handshake -- a burst of handshakes is where SYNs get lost).
+        # Keep-alive pool: an idle connection is closed by US after KEEPALIVE_EXPIRY, before the
+        # server's own idle timeout, so a request never goes out on a connection the server has
+        # already dropped (only one connection is pinged: the read endpoints allow 1 request/second).
         self._http = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=httpx.Timeout(timeout, connect=3.0),
             headers={"Content-Type": "application/json"},
-            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=120.0),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8,
+                                keepalive_expiry=constant.KEEPALIVE_EXPIRY),
         )
 
     def set_token(self, token: str, user_id: str | None = None):
@@ -127,6 +128,9 @@ class _BaseClient:
         except httpx.HTTPError as e:
             phase = "connect" if isinstance(e, _CONNECT_PHASE) else "read"
             raise XTSTransportError(f"{method} {path}: {e.__class__.__name__}: {e}", phase, e.__class__.__name__) from e
+        except RuntimeError as e:
+            # httpx raises RuntimeError on a closed client: the session ended, nothing was sent
+            raise XTSTransportError(constant.SESSION_LOST_ERROR, "connect", "SessionLost") from e
         try:
             body = orjson.loads(r.content) if r.content else {}
         except ValueError:
@@ -149,6 +153,7 @@ class XTSInteractiveClient(_BaseClient):
     RETRY_DELAY = constant.RETRY_DELAY
     WARM_CONNECTIONS = constant.WARM_CONNECTIONS
     KEEPALIVE_EVERY = constant.KEEPALIVE_EVERY
+    GET_MIN_INTERVAL = constant.GET_MIN_INTERVAL
 
     def __init__(self, origin: str, path: str = "/interactive", timeout: float = 10.0):
         super().__init__(origin, path, timeout)
@@ -161,6 +166,31 @@ class XTSInteractiveClient(_BaseClient):
         self.enums: dict = {}
         self._throttle = _OrderThrottle(self.ORDER_THROTTLE_RATE)
         self._in_flight = asyncio.Semaphore(self.MAX_IN_FLIGHT)
+        self._next_get: dict[str, float] = {}             # read endpoint -> earliest time of its next call
+        self._get_queued: dict[tuple, asyncio.Task] = {}  # (endpoint, params) -> the call waiting for its turn
+
+    async def _get(self, path: str, params=None) -> Any:
+        """A read endpoint, at most one call per GET_MIN_INTERVAL (XTS rate-limit table:
+        1 request/second each). Callers that arrive while a call is waiting for its turn
+        share that call's reply, so ten legs polling the order book cost one request."""
+        key = (path, tuple(sorted((params or {}).items())))
+        task = self._get_queued.get(key)
+        if task is None:
+            task = asyncio.get_running_loop().create_task(self._get_in_turn(key, path, params))
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            self._get_queued[key] = task
+        return await asyncio.shield(task)
+
+    async def _get_in_turn(self, key: tuple, path: str, params) -> Any:
+        now = time.monotonic()
+        slot = max(now, self._next_get.get(path, 0.0))
+        self._next_get[path] = slot + self.GET_MIN_INTERVAL
+        try:
+            if slot > now:
+                await asyncio.sleep(slot - now)
+        finally:
+            self._get_queued.pop(key, None)
+        return await self._request("GET", path, params=params)
 
     async def _order_call(self, method: str, path: str, *, json_body=None, params=None, tag: str = "") -> Any:
         """Order placement / modify / cancel with the rules a lost packet needs:
@@ -180,7 +210,7 @@ class XTSInteractiveClient(_BaseClient):
                                 logger.warning(f"[XTS] {e.kind} on {path} but order {tag} is in the book -- adopted")
                                 return found
                         raise
-                    if attempt == self.CONNECT_RETRIES:
+                    if attempt == self.CONNECT_RETRIES or e.kind == "SessionLost":
                         raise
                     logger.warning(f"[XTS] {e.kind} on {method} {path} (attempt {attempt}) -- retrying")
                     await asyncio.sleep(self.RETRY_DELAY)
@@ -194,21 +224,17 @@ class XTSInteractiveClient(_BaseClient):
             pass
         return None
 
-    async def profile(self) -> Any:
-        return await self._request("GET", "/user/profile", params=self._client_params())
-
     async def warm_up(self) -> None:
-        """Open WARM_CONNECTIONS keep-alive connections in parallel so a multi-leg
-        entry never has to complete TCP handshakes first."""
+        """Open the keep-alive connection at login (WARM_CONNECTIONS is 1: /user/profile
+        allows one request per second)."""
         results = await asyncio.gather(*(self.profile() for _ in range(self.WARM_CONNECTIONS)), return_exceptions=True)
         bad = [r for r in results if isinstance(r, Exception)]
         if bad:
             logger.warning(f"[XTS] warm-up: {len(bad)}/{self.WARM_CONNECTIONS} connections failed ({bad[0]})")
 
     async def keepalive_loop(self) -> None:
-        """WARM_CONNECTIONS concurrent light requests every KEEPALIVE_EVERY seconds, so
-        EVERY pooled connection carries traffic inside the server's idle timeout (one
-        ping would keep a single connection alive and let the others go stale)."""
+        """One light request every KEEPALIVE_EVERY seconds keeps a connection open for the next
+        order; the other pooled connections are closed by the client at KEEPALIVE_EXPIRY."""
         while True:
             await asyncio.sleep(self.KEEPALIVE_EVERY)
             results = await asyncio.gather(*(self.profile() for _ in range(self.WARM_CONNECTIONS)), return_exceptions=True)
@@ -372,32 +398,32 @@ class XTSInteractiveClient(_BaseClient):
 
 
     async def order_book(self) -> list[dict]:
-        return await self._request("GET", "/orders", params=self._client_params()) or []
+        return await self._get("/orders", self._client_params()) or []
 
 
     async def order_history(self, app_order_id: str) -> list[dict]:
         params = {"appOrderID": app_order_id, **self._client_params()}
-        return await self._request("GET", "/orders", params=params) or []
+        return await self._get("/orders", params) or []
 
 
     async def trade_book(self) -> list[dict]:
-        return await self._request("GET", "/orders/trades", params=self._client_params()) or []
+        return await self._get("/orders/trades", self._client_params()) or []
 
 
     async def positions(self, day_or_net: str = "DayWise") -> list[dict]:
         params = {"dayOrNet": day_or_net, **self._book_params()}
-        result = await self._request("GET", "/portfolio/positions", params=params)
+        result = await self._get("/portfolio/positions", params)
         if isinstance(result, dict):
             return result.get("positionList") or []
         return result or []
 
 
     async def balance(self) -> dict:
-        return await self._request("GET", "/user/balance", params=self._client_params()) or {}
+        return await self._get("/user/balance", self._client_params()) or {}
 
 
     async def profile(self) -> dict:
-        return await self._request("GET", "/user/profile", params=self._client_params()) or {}
+        return await self._get("/user/profile", self._client_params()) or {}
 
 
     def stream(self) -> "XTSInteractiveStream":

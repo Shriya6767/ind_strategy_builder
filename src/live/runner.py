@@ -39,6 +39,7 @@ from src.core.constant import (
     QUANTITY, COST_BUFFER_PCT, OVERNIGHT_PAUSE_SECS, OVERNIGHT_REASON, RESTART_REASON, TERMINAL_STATUSES,
     MARGIN_ERROR_MARKERS, PREMIUM_TYPES, UNDERLYING_TYPES, OPEN_STATUSES, PENDING_STATUSES, MULTIDAY_TYPES,
     EXIT_RETRY_BASE_SECS, EXIT_RETRY_MAX_SECS, EXIT_RETRY_TRANSIENT_SECS, TRANSIENT_BROKER_MARKERS,
+    SESSION_LOST_ERROR, NOT_RESTARTED_REASON, ENTRY_UNRESOLVED_ERROR,
 )
 from src.core.logger import get_logger
 from src.live import deployment_store as store
@@ -238,6 +239,7 @@ class DeploymentRunner:
         self._trade_id = 0
         self._task: asyncio.Task | None = None
         self._done = asyncio.Event()
+        self._restored = asyncio.Event()          # set once the legs are loaded (a restore) or not needed
         self._squaring = False
         self._entering = False
         self._armed = False
@@ -462,8 +464,12 @@ class DeploymentRunner:
     async def run(self):
         try:
             if self.restore:
-                await self._restore()
+                try:
+                    await self._restore()
+                finally:
+                    self._restored.set()
             else:
+                self._restored.set()
                 if self._exec_time_note:
                     self._event(self._exec_time_note, "warn")
                 if not self._plan_dates():
@@ -541,6 +547,8 @@ class DeploymentRunner:
         if now < self.entry_dt:
             self._set_status("scheduled", f"entry at {self.entry_dt:%Y-%m-%d %H:%M:%S}")
             while True:
+                if not self.active:
+                    return False              # cancelled / squared off / switched to manual before the entry
                 remaining = (self.entry_dt - now_ist()).total_seconds()
                 if remaining <= 0:
                     break
@@ -558,6 +566,8 @@ class DeploymentRunner:
         exits today: this one enters only after it has finished."""
         waiting_on = None
         while True:
+            if not self.active:
+                return False
             older = [d for d in await asyncio.to_thread(store.active_deployments_of, self.user_id, self.dep["strategy_id"])
                      if d["deployment_id"] < self.id]
             if not older:
@@ -728,7 +738,10 @@ class DeploymentRunner:
             await self._squareoff_all("margin_error")
             self._finish("error", f"leg(s) {nums} margin error: {failed[0].error}")
             return
-        if initial and not filled and not self._any_open() and not self._waiting:
+        # broker session ended (no order reached the broker) or already awaiting Resume: the
+        # failed leg joins the Resume retry, the deployment is never ended here
+        keep = self.halted or any(SESSION_LOST_ERROR in str(l.error or "") for l in failed)
+        if initial and not filled and not self._any_open() and not self._waiting and not keep:
             self._finish("error", f"no leg could enter: {failed[0].error}")
             return
         self._halt(failed)
@@ -805,7 +818,7 @@ class DeploymentRunner:
                 await self._place_entry(leg, timeout=remaining)
             if leg.status != "error":
                 return leg
-            if any(m in str(leg.error or "").lower() for m in MARGIN_ERROR_MARKERS):
+            if any(m in str(leg.error or "").lower() for m in MARGIN_ERROR_MARKERS) or SESSION_LOST_ERROR in str(leg.error or ""):
                 return leg
             remaining = (deadline - now_ist()).total_seconds()
             if remaining <= self.RESUME_RETRY_GAP_SECS + 1:
@@ -1127,7 +1140,14 @@ class DeploymentRunner:
                 self._spawn(self._enter_sequential(leg) if leg.kind == "observation" else self._enter_conditional(leg))
 
     async def _enter_conditional(self, leg: LegState):
-        await self._place_entry(leg)
+        try:
+            await self._place_entry(leg)
+        except Exception as e:
+            # a background task: an unexpected failure must end as a leg error, never as a leg left 'entering'
+            logger.exception(f"[RUN {self.id}] leg {leg.leg_number} entry failed: {e}")
+            leg.status, leg.error = "error", f"entry failed -- {e}"
+            self._event(f"Leg {leg.leg_number}: {leg.error}", "error")
+            self._persist_leg(leg)
         await self._after_entries([leg])
 
     async def _enter_sequential(self, obs: LegState):
@@ -1456,6 +1476,13 @@ class DeploymentRunner:
     async def _exit_leg(self, leg: LegState, reason: str):
         if leg.status not in ("open", "exiting"):
             return
+        if getattr(self.broker, "session_lost", False):
+            # no order can reach the broker: a resting SL-L stays as it is and the exit is retried
+            leg.status, leg.error = "open", f"exit order not sent -- {SESSION_LOST_ERROR}"
+            self._exit_problem(leg, f"Leg {leg.leg_number}: {leg.error}. Position still open!")
+            self._exit_failed(leg)
+            self._persist_leg(leg)
+            return
         leg.status = "exiting"
         side = _flip(leg.side)
         ltp = self.store.ltp(leg.key) or leg.entry_price
@@ -1740,7 +1767,7 @@ class DeploymentRunner:
             if now >= self.exit_dt:
                 if self.overnight_paused:
                     self._event(f"Exit time {hms(self.exit_secs)} on {self.exit_date} reached while paused -- strategy was not restarted", "error")
-                    await self.switch_to_manual("not restarted before exit time -- position still open at the broker", status="error")
+                    await self.switch_to_manual(NOT_RESTARTED_REASON, status="error")
                     break
                 self._event(f"Exit time {hms(self.exit_secs)} on {self.exit_date} reached -- squaring off")
                 await self._squareoff_all("exit_time")
@@ -1804,11 +1831,12 @@ class DeploymentRunner:
     async def _restore(self):
         rows = await asyncio.to_thread(store.list_legs, self.id)
         pending = await asyncio.to_thread(store.list_waits, self.id)
-        if self.is_positional and self.status == "scheduled":
+        if self.is_positional and self.status == "scheduled" and not self.overnight_paused:
             if not self._plan_dates():
                 return
         if not rows and not pending and self.status in ("scheduled", "running", "paused"):
             self._event("Worker restarted before entry -- resuming schedule")
+            self._restored.set()
             if await self._wait_for_entry():
                 await self._enter_all(reverse=False, mode="ENTRY")
             return
@@ -1877,6 +1905,12 @@ class DeploymentRunner:
             if leg.status in ("entering", "exiting"):
                 oid = leg.entry_order_id if leg.status == "entering" else leg.exit_order_id
                 row = book.get(str(oid)) if oid else None
+                if row is None and leg.status == "entering" and not oid:
+                    # the worker stopped before the order id was saved: find the order by its tag
+                    tag = f"D{self.id}{leg.tag('E')}"[:20]
+                    row = next((b for b in book.values() if str(b.get("OrderUniqueIdentifier") or "") == tag), None)
+                    if row:
+                        oid = leg.entry_order_id = str(row.get("AppOrderID"))
                 upd = OrderUpdate.from_xts(row) if row else None
                 if leg.status == "entering":
                     if upd and upd.status == "Filled" and leg.contract:
@@ -1889,7 +1923,7 @@ class DeploymentRunner:
                                 await self.broker.cancel(oid, "")
                             except XTSError:
                                 pass
-                        leg.status, leg.error = "error", "entry unresolved across restart"
+                        leg.status, leg.error = "error", ENTRY_UNRESOLVED_ERROR
                         self._persist_leg(leg)
                 else:
                     if upd and upd.status == "Filled":
@@ -1931,8 +1965,12 @@ class DeploymentRunner:
             await self._spot()
         await self._reconcile_with_broker("restore")   # the broker's book is the truth after a restart
         await self._restore_waits()
-        if self.halted:                                   # legs awaiting Resume survive a worker restart
-            latest = {l.leg_number: l for l in self.legs if l.kind == "trade"}
+        latest = {l.leg_number: l for l in self.legs if l.kind == "trade"}
+        # an entry cut off by the restart never leaves a 'running' strategy with a missing leg: Error + Resume
+        unresolved = [l for l in latest.values() if l.status == "error" and l.error == ENTRY_UNRESOLVED_ERROR]
+        if unresolved and not self.halted:
+            self._halt(unresolved)
+        elif self.halted:                                 # legs awaiting Resume survive a worker restart
             self.failed_legs = [l for l in latest.values() if l.status == "error"]
             self._event(f"Restored with leg(s) {self._failed_nums()} never entered -- they await Resume; "
                         f"the open legs are monitored", "warn")
@@ -2201,8 +2239,13 @@ class DeploymentRunner:
     def _spawn(self, coro):
         t = asyncio.get_running_loop().create_task(coro)
         self._pending_tasks.add(t)
-        t.add_done_callback(self._pending_tasks.discard)
+        t.add_done_callback(self._spawn_done)
         return t
+
+    def _spawn_done(self, t: asyncio.Task):
+        self._pending_tasks.discard(t)
+        if not t.cancelled() and t.exception() is not None:      # a background task must never fail silently
+            logger.error(f"[RUN {self.id}] background task failed: {t.exception()!r}", exc_info=t.exception())
 
     def _set_status(self, status: str, reason: str | None):
         self.status, self.status_reason = status, reason
@@ -2338,6 +2381,8 @@ def _flip(side: str) -> str:
 def _order_failure(what: str, e: XTSError) -> str:
     """Wording that tells a broker REJECTION from a request that never reached it."""
     if isinstance(e, XTSTransportError):
+        if e.kind == "SessionLost":
+            return f"{what} order not sent -- {SESSION_LOST_ERROR}"
         if e.phase == "connect":
             return f"{what} order not sent -- could not reach the broker ({e.kind})"
         return f"{what} order status unknown -- no reply from the broker ({e.kind}) and not in the order book"
