@@ -10,8 +10,8 @@ Design for speed:
 * one persistent `httpx.AsyncClient` per session (keep-alive pool, no TLS
   handshake per order);
 * orjson for every body;
-* a token-bucket throttle on the order endpoints (XTS: 10 order calls/s
-  across place/modify/cancel) so a burst of legs never draws a 429;
+* a slot throttle on the order endpoints (XTS: 10 order calls/s across
+  place/modify/cancel, counted at the broker) so a burst of legs never draws a 429;
 * the interactive Socket.IO stream pushes order/trade events, so fills are
   seen the moment the exchange confirms them -- no polling.
 """
@@ -67,24 +67,37 @@ def _unwrap(body: Any) -> Any:
 
 
 class _OrderThrottle:
-    """At most `rate` calls per rolling second; awaits instead of failing."""
+    """At most `rate` order calls in any rolling second AS THE BROKER RECEIVES THEM. A call
+    takes one of `rate` slots before it is sent and the slot is free again `window` seconds
+    after its REPLY arrived. The broker received that call before it replied, so the call
+    that reuses the slot reaches the broker more than `window` later whatever the network
+    delay of either one (counting from our send time once let an 11th call land inside the
+    broker's second: HTTP 429). Calls beyond the limit wait; none is dropped."""
 
-    def __init__(self, rate: int = 10):
-        self.rate = rate
-        self._stamps: list[float] = []
-        self._lock = asyncio.Lock()
+    def __init__(self, rate: int = 10, window: float = 1.0):
+        self.rate, self.window = rate, window
+        self._slots = asyncio.Semaphore(rate) if rate > 0 else None      # rate <= 0: throttle disabled
+        self._hold_until = 0.0
 
-    async def acquire(self):
-        if self.rate <= 0:
-            return                                   # throttle disabled
-        async with self._lock:
-            while True:
-                now = time.monotonic()
-                self._stamps = [s for s in self._stamps if now - s < 1.0]
-                if len(self._stamps) < self.rate:
-                    self._stamps.append(now)
-                    return
-                await asyncio.sleep(1.0 - (now - self._stamps[0]) + 0.005)
+    async def __aenter__(self):
+        if self._slots is None:
+            return
+        await self._slots.acquire()
+        try:
+            wait = self._hold_until - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    async def __aexit__(self, *exc):
+        if self._slots is not None:
+            asyncio.get_running_loop().call_later(self.window, self._slots.release)
+
+    def hold(self):
+        """The broker answered 429: no order call is sent until a full window has passed."""
+        self._hold_until = time.monotonic() + self.window
 
 
 class _BaseClient:
@@ -148,6 +161,8 @@ class _BaseClient:
 # Interactive (orders) API
 class XTSInteractiveClient(_BaseClient):
     ORDER_THROTTLE_RATE = constant.ORDER_THROTTLE_RATE
+    ORDER_THROTTLE_WINDOW = constant.ORDER_THROTTLE_WINDOW
+    RATE_LIMIT_RETRIES = constant.RATE_LIMIT_RETRIES
     MAX_IN_FLIGHT = constant.MAX_IN_FLIGHT
     CONNECT_RETRIES = constant.CONNECT_RETRIES
     RETRY_DELAY = constant.RETRY_DELAY
@@ -164,7 +179,7 @@ class XTSInteractiveClient(_BaseClient):
         self.book_client_id_override: str | None = None   # the worker sets it from the stored session (it never logs in)
         self.client_id_source: str = ""            # how the ORDER client id was chosen, for the login log and the Broker page
         self.enums: dict = {}
-        self._throttle = _OrderThrottle(self.ORDER_THROTTLE_RATE)
+        self._throttle = _OrderThrottle(self.ORDER_THROTTLE_RATE, self.ORDER_THROTTLE_WINDOW)
         self._in_flight = asyncio.Semaphore(self.MAX_IN_FLIGHT)
         self._next_get: dict[str, float] = {}             # read endpoint -> earliest time of its next call
         self._get_queued: dict[tuple, asyncio.Task] = {}  # (endpoint, params) -> the call waiting for its turn
@@ -196,12 +211,14 @@ class XTSInteractiveClient(_BaseClient):
         """Order placement / modify / cancel with the rules a lost packet needs:
         connect-phase failures are retried (the broker saw nothing); a reply lost
         after sending (read phase) is resolved from the order book by the order's
-        tag so an order is never duplicated."""
+        tag so an order is never duplicated. HTTP 429 (rate limit: the broker accepted
+        nothing) holds every order call for one window and sends this one again."""
         async with self._in_flight:
-            for attempt in range(1, self.CONNECT_RETRIES + 1):
-                await self._throttle.acquire()
+            attempt, limited = 1, 0
+            while True:
                 try:
-                    return await self._request(method, path, json_body=json_body, params=params)
+                    async with self._throttle:
+                        return await self._request(method, path, json_body=json_body, params=params)
                 except XTSTransportError as e:
                     if e.phase == "read":
                         if method == "POST" and tag:
@@ -213,7 +230,20 @@ class XTSInteractiveClient(_BaseClient):
                     if attempt == self.CONNECT_RETRIES or e.kind == "SessionLost":
                         raise
                     logger.warning(f"[XTS] {e.kind} on {method} {path} (attempt {attempt}) -- retrying")
+                    attempt += 1
                     await asyncio.sleep(self.RETRY_DELAY)
+                except XTSError as e:
+                    if e.http_status != 429 or limited == self.RATE_LIMIT_RETRIES:
+                        raise
+                    limited += 1
+                    self._throttle.hold()
+                    logger.warning(f"[XTS] HTTP 429 on {method} {path} {tag} (rate limit, {limited}/{self.RATE_LIMIT_RETRIES}) "
+                                   f"-- order calls held for {self.ORDER_THROTTLE_WINDOW}s, then sent again")
+                    if method == "POST" and tag:
+                        found = await self._find_by_tag(tag)
+                        if found is not None:
+                            logger.warning(f"[XTS] HTTP 429 on {path} but order {tag} is in the book -- adopted")
+                            return found
 
     async def _find_by_tag(self, tag: str) -> dict | None:
         try:
@@ -368,8 +398,8 @@ class XTSInteractiveClient(_BaseClient):
         body = {"exchangeSegment": segment, "exchangeInstrumentID": int(instrument_id)}
         if self.client_id:
             body["clientID"] = self.client_id
-        await self._throttle.acquire()
-        return await self._request("POST", "/orders/cancelall", json_body=body)
+        async with self._throttle:
+            return await self._request("POST", "/orders/cancelall", json_body=body)
 
 
     def _client_params(self) -> dict:

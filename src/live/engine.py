@@ -14,7 +14,7 @@ running / paused in the DB, then run three background loops:
 from src.core.modules import asyncio, time, orjson, datetime, date, timedelta, WebSocket, Optional
 from src.core import config
 from src.core.logger import get_logger
-from src.core.constant import PRO_CLIENT_PLACEHOLDER, RESTORE_WAIT_SECS, RESTART_REASON
+from src.core.constant import PRO_CLIENT_PLACEHOLDER, RESTORE_WAIT_SECS, RESTART_REASON, BROKER_DISCONNECT_SECS
 from src.live import deployment_store as store
 from src.live.deployment_store import DbWriter
 from src.live.feed import TickStore, XTSMarketFeed, Key
@@ -24,7 +24,7 @@ from src.live.broker_store import BrokerAccountService
 from src.live.runner import DeploymentRunner, TERMINAL_STATUSES
 from src.live.execution import ExecutionSettings
 from src.live.xts_client import SEG_BSECM, XTSError, MARKETDATA_PATH
-from src.live.timeutil import today_ist, now_ist, parse_hms, secs_now
+from src.live.timeutil import today_ist, now_ist, parse_hms, secs_now, is_trading_day, next_trading_day
 
 logger = get_logger(__name__)
 
@@ -34,6 +34,12 @@ def _needs_restore(dep: dict) -> bool:
     is scheduled ("restart scheduled at ...") is `scheduled` too but already has a position:
     it must be restored, never entered again."""
     return dep["status"] != "scheduled" or str(dep.get("status_reason") or "").startswith(RESTART_REASON)
+
+
+def _connection_hours() -> bool:
+    """Broker sockets and the keep-alive ping run only on a trading day, from the daily
+    session reset time (LIVE_SESSION_RESET_TIME) to BROKER_DISCONNECT_SECS."""
+    return is_trading_day(today_ist()) and parse_hms(config.LIVE_SESSION_RESET_TIME) <= secs_now() < BROKER_DISCONNECT_SECS
 
 
 def _restart_at(body: dict | None) -> int | None:
@@ -55,11 +61,16 @@ class LiveEngine:
         self._tasks: list[asyncio.Task] = []
         self._feed_relogin_for: date | None = None
         self._waiting_broker: set[int] = set()            # restores blocked on a stale broker session (logged once)
+        self.offline = False                               # outside connection hours: no broker socket, no keep-alive
+        self._resume_errors: dict[str, str] = {}           # feed name -> last morning-connect error (logged once per text)
         self._lock = asyncio.Lock()
         self.started_at = time.time()
 
 
     async def start(self):
+        self.offline = not _connection_hours()
+        if self.offline:
+            logger.info(f"[ENGINE] outside connection hours -- starting without broker sockets (they open at {self._next_connect()})")
         if config.LIVE_FEED_APP_KEY and config.LIVE_FEED_SECRET and config.LIVE_FEED_ROOT:
             try:
                 await self._open_feed("platform", config.LIVE_FEED_ROOT, config.LIVE_FEED_APP_KEY, config.LIVE_FEED_SECRET)
@@ -93,7 +104,7 @@ class LiveEngine:
         from src.live.broker_store import _split_url
         origin, _ = _split_url(root, MARKETDATA_PATH)
         feed = XTSMarketFeed(origin, MARKETDATA_PATH, app_key, secret, self.store, config.LIVE_FEED_PUBLISH_FORMAT, name=name)
-        await feed.start()
+        await feed.start(connect=not self.offline)
         self.feeds[app_key] = feed
         if self.master is None or self.master.as_of != today_ist():
             self.master = await InstrumentMaster.load(feed.client, config.LIVE_MASTER_CACHE_DIR, today_ist(),
@@ -153,7 +164,7 @@ class LiveEngine:
         listed = (sess.get("order_types") or "").lower()
         broker.supports_stop_limit = ("stoplimit" in listed) if listed else None
         broker.on_session_lost = lambda acct=acct, token=sess["token"]: self._session_lost(acct, token)
-        await broker.connect()
+        await broker.connect(sockets=not self.offline)
         self.brokers[acct] = broker
         # runners that started on an older session (overnight BTST / positional
         # holds) must exit through TODAY's token, not yesterday's
@@ -358,7 +369,50 @@ class LiveEngine:
             return
         self._feed_relogin_for = today
         for f in self.feeds.values():
-            await f.relogin("daily session reset")
+            if not f.suspended:
+                await f.relogin("daily session reset")
+
+    @staticmethod
+    def _next_connect() -> str:
+        today, reset = today_ist(), config.LIVE_SESSION_RESET_TIME
+        day = today if is_trading_day(today) and secs_now() < parse_hms(reset) else next_trading_day(today)
+        return f"{reset} on {day}"
+
+    async def _connection_window(self):
+        """Broker connections follow the market. At BROKER_DISCONNECT_SECS the market-data
+        sockets, the order sockets and the keep-alive pings are closed; at the daily session
+        reset time of the next trading day they are opened again. A planned close: runners,
+        stored sessions and REST calls are untouched and no session-lost event is raised."""
+        if not _connection_hours():
+            if not self.offline:
+                self.offline = True
+                for x in list(self.feeds.values()) + list(self.brokers.values()):
+                    try:
+                        await x.suspend()
+                    except Exception as e:
+                        logger.warning(f"[ENGINE] closing a broker connection failed: {e}")
+                logger.info(f"[ENGINE] market closed -- broker connections closed until {self._next_connect()}")
+            return
+        if self.offline:
+            self.offline = False
+            self._feed_relogin_for = today_ist()           # the connect below logs in after today's reset
+            logger.info("[ENGINE] connection hours started -- opening broker connections")
+            for b in list(self.brokers.values()):
+                try:
+                    await b.resume()
+                except Exception as e:
+                    logger.warning(f"[ENGINE] order socket reconnect failed: {e}")
+        for f in list(self.feeds.values()):
+            if not f.suspended:
+                continue
+            try:
+                await f.resume()
+                self._resume_errors.pop(f.name, None)
+                logger.info(f"[ENGINE] market data feed {f.name} connected")
+            except Exception as e:
+                if self._resume_errors.get(f.name) != str(e):       # retried every scan, logged once per reason
+                    self._resume_errors[f.name] = str(e)
+                    logger.warning(f"[ENGINE] market data feed {f.name} not connected yet ({e}) -- retrying every 30s")
 
     async def _scan_loop(self):
         while True:
@@ -366,6 +420,7 @@ class LiveEngine:
                 await asyncio.sleep(30)
                 await self._refresh_feeds()
                 await self._refresh_brokers()
+                await self._connection_window()
                 for dep in store.list_active_deployments():
                     if dep["deployment_id"] not in self.runners and not self._expired(dep):
                         try:
@@ -440,6 +495,7 @@ class LiveEngine:
         return {
             "status": "ok",
             "uptime_sec": int(time.time() - self.started_at),
+            "offline": self.offline,
             "master_loaded": self.master is not None,
             "master_as_of": str(self.master.as_of) if self.master else None,
             "index_key": self.index_key,
