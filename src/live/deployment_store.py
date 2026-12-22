@@ -105,7 +105,8 @@ def list_deployments(user_id: int, trade_date: date | None = None, include_archi
                      with_active: bool = False) -> list[dict]:
     def q(cur):
         sql = """SELECT deployment_id, strategy_id, strategy_name, version, broker_account_id, mode, trade_date,
-                        exit_date, status, status_reason, realised_pnl, is_archived, created_at, updated_at
+                        exit_date, status, status_reason, realised_pnl, is_archived, created_at, updated_at,
+                        strategy_snapshot->>'restart_at' AS restart_at
                  FROM live_deployment WHERE user_id = %s"""
         params = [user_id]
         if trade_date is not None:
@@ -186,6 +187,15 @@ def expire_deployment(deployment_id: int) -> str:
                     (deployment_id, f"Deployment {status} ({reason}) -- closed without a runner"))
         return status
     return _run(q)
+
+
+def set_restart_at(deployment_id: int, restart_at: str) -> None:
+    """The time of the latest Restart of a hold ("YYYY-MM-DD HH:MM:SS", pending or already done),
+    kept as a key of the strategy_snapshot JSON so it survives a worker restart without a column."""
+    def q(cur):
+        cur.execute("""UPDATE live_deployment SET strategy_snapshot = jsonb_set(strategy_snapshot, '{restart_at}', to_jsonb(%s::text)),
+                       updated_at = NOW() WHERE deployment_id = %s""", (restart_at, deployment_id))
+    _run(q)
 
 
 def set_realised_pnl(deployment_id: int, pnl: float) -> None:
