@@ -14,6 +14,7 @@ MARKET_CLOSE_SECS = 15 * 3600 + 40 * 60      # 15:40:00 -- BSE F&O close since M
 MARKET_CLOSE_SECS_BEFORE = 15 * 3600 + 30 * 60   # 15:30:00 -- close of every session before MARKET_CLOSE_EXTENDED_FROM
 MARKET_CLOSE_EXTENDED_FROM = "2026-08-03"    # first session traded to 15:40 (backtest day-1 close switches here)
 OVERNIGHT_PAUSE_SECS = 15 * 3600 + 45 * 60   # BTST / positional holds pause at 15:45
+BROKER_DISCONNECT_SECS = 16 * 3600           # 16:00 -- broker sockets + keep-alive closed until LIVE_SESSION_RESET_TIME of the next trading day
 ENTRY_TIME_WINDOW = ("09:15:15", "15:39:00")   # AlgoTest's activation dialog limits (close - 1 min)
 EXIT_TIME_WINDOW = ("09:15:05", "15:39:30")
 DEFAULT_ENTRY_TIME = "09:16:00"
@@ -44,6 +45,7 @@ MARGIN_ERROR_MARKERS = ("margin", "insufficient", "fund")     # broker rejection
 REENTRY_CUTOFF_SECS = 60        # no fresh entry (re-entry / conditional fill) inside this window before exit_time
 STALE_LTP_SECS = 30             # log (never an event) when a leg's LTP is older than this
 STALE_WARN_EVERY_SECS = 30      # at most one such log line per leg per this interval
+QUOTE_CHECK_GAP_SECS = 1.0      # log-only broker quote checks (stale LTP at exit) go out one at a time, this far apart
 RECONCILE_EVERY_SECS = 60       # live mode: compare open legs with the broker's position book this often
 RECONCILE_GRACE_SECS = 20       # a leg filled less than this long ago is not judged against the position book
 PREDECESSOR_POLL_SECS = 5       # how often a successor deployment checks whether the older one has exited
@@ -69,8 +71,10 @@ ORDER_TERMINAL_STATES = ("Filled", "Cancelled", "Rejected")
 # XTS Interactive rate-limit table (developers.symphonyfintech.in/doc/interactive): place + modify +
 # cancel share 10 requests/second; the read endpoints (profile, balance, order book, trade book,
 # positions, holdings) allow 1 request/second EACH. Exceeding a limit returns HTTP 429.
-ORDER_THROTTLE_RATE = 10
-GET_MIN_INTERVAL = 1.0          # seconds between two calls of the same read endpoint
+ORDER_THROTTLE_RATE = 9         # order calls per window: one under the documented 10 (the broker's count may be off by one)
+ORDER_THROTTLE_WINDOW = 1.1     # an order slot is free again this long after its REPLY arrived (the broker's rolling second + margin)
+RATE_LIMIT_RETRIES = 3          # an order call answered HTTP 429 (nothing accepted) is sent again this many times
+GET_MIN_INTERVAL = 1.0         # seconds between two calls of the same read endpoint
 MAX_IN_FLIGHT = 8               # order calls in flight at once (a 50-leg strategy streams, it does not burst)
 CONNECT_RETRIES = 3             # attempts when the TCP connect fails (nothing was sent yet)
 RETRY_DELAY = 0.2

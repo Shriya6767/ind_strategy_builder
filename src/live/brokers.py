@@ -160,7 +160,7 @@ class XTSBroker(Broker):
         if any(m in str(e).lower() for m in self.SESSION_DEAD_MARKERS):
             self._on_logout()
 
-    async def connect(self):
+    async def _open_stream(self):
         self.stream = self.client.stream()
         self.stream.on_order = self._on_order
         self.stream.on_trade = self._on_order          # trade events carry the same order fields
@@ -169,13 +169,39 @@ class XTSBroker(Broker):
             await self.stream.start()
         except Exception as e:
             logger.error(f"[XTS-BROKER] order stream connect failed (will poll order book): {e}")
+
+    async def connect(self, sockets: bool = True):
+        """`sockets=False` (outside connection hours): the token is checked, but no order
+        socket and no keep-alive ping are started until resume()."""
+        self.suspended = not sockets
+        if sockets:
+            await self._open_stream()
         # sanity: the token works; a dead token must not leave the order stream running
         try:
             await self.client.order_book()
         except Exception:
             await self.close()
             raise
-        await self.client.warm_up()
+        if sockets:
+            await self.client.warm_up()
+            self._keepalive = asyncio.get_running_loop().create_task(self.client.keepalive_loop())
+
+    async def suspend(self):
+        """Planned close outside market hours: the order socket and the keep-alive ping stop;
+        the session and the REST client stay, so a cancel / square-off command still works."""
+        self.suspended = True
+        if getattr(self, "_keepalive", None):
+            self._keepalive.cancel()
+            self._keepalive = None
+        stream, self.stream = self.stream, None
+        if stream:
+            await stream.stop()
+
+    async def resume(self):
+        if not getattr(self, "suspended", False) or self.session_lost:
+            return
+        self.suspended = False
+        await self._open_stream()
         self._keepalive = asyncio.get_running_loop().create_task(self.client.keepalive_loop())
 
     async def close(self):

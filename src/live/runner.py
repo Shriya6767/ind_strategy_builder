@@ -1497,6 +1497,8 @@ class DeploymentRunner:
         side = _flip(leg.side)
         ltp = self.store.ltp(leg.key) or leg.entry_price
         self._warn_if_stale(leg, "exit")
+        if self.store.age(leg.key) > self.STALE_LTP_SECS:
+            self._check_broker_quote(leg, f"{reason} exit")
         ls = self._ls(leg.leg_number)
         order_type = ls.exit_order_type
         _, bid, ask = self.store.quote(leg.key)
@@ -1580,6 +1582,7 @@ class DeploymentRunner:
         if upd is None or upd.status != "Filled":
             leg.status, leg.error = "open", f"exit {_order_outcome(upd)}"
             self._exit_problem(leg, f"Leg {leg.leg_number}: EXIT {_order_outcome(upd).upper()} -- position still open, square off manually")
+            self._check_broker_quote(leg, "exit not filled")
             self._exit_failed(leg)
             self._persist_leg(leg)
             return
@@ -2245,6 +2248,34 @@ class DeploymentRunner:
         # log only -- never an event for the frontend (a quiet strike is normal; the index age tells a dead feed apart)
         logger.warning(f"[RUN {self.id}] Leg {leg.leg_number}: LTP {self.store.ltp(leg.key)} of {symbol} is {age:.0f}s old "
                        f"and not updated ({where}); SENSEX tick is {index_age:.0f}s old")
+
+    QUOTE_CHECK_GAP_SECS = constant.QUOTE_CHECK_GAP_SECS
+    _quote_checks: set = set()                # detached log-only tasks: they must outlive a runner that finishes
+    _quote_check_turn = asyncio.Lock()
+
+    def _check_broker_quote(self, leg: LegState, where: str):
+        """Log only -- no event, no effect on any price or order: the quote we hold next to the
+        broker's REST quote of the same contract, to tell a strike nobody traded (both old) from
+        ticks that never reached us (the broker's quote is newer)."""
+        if leg.key is None or not hasattr(self.feed, "peek"):
+            return
+        ltp, bid, ask = self.store.quote(leg.key)
+        head = (f"[RUN {self.id}] Leg {leg.leg_number}: quote check ({where}) {getattr(leg.contract, 'symbol', leg.key)} "
+                f"-- stored LTP {ltp} bid {bid} ask {ask}, {self.store.age(leg.key):.0f}s old")
+        asked = time.time()
+
+        async def fetch():
+            async with DeploymentRunner._quote_check_turn:
+                try:
+                    q = await asyncio.wait_for(self.feed.peek(leg.key), 10)
+                    logger.warning(f"{head}; broker quote {time.time() - asked:.1f}s later: {q}")
+                except Exception as e:
+                    logger.warning(f"{head}; broker quote failed: {e.__class__.__name__}: {e}")
+                await asyncio.sleep(self.QUOTE_CHECK_GAP_SECS)
+
+        t = asyncio.get_running_loop().create_task(fetch())
+        self._quote_checks.add(t)
+        t.add_done_callback(self._quote_checks.discard)
 
     def _spawn(self, coro):
         t = asyncio.get_running_loop().create_task(coro)

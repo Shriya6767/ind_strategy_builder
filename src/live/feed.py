@@ -195,6 +195,7 @@ class XTSMarketFeed:
         self._binary_warned = False
         self._relogin_at = 0.0
         self._sub_batch = 50
+        self.suspended = False                    # outside connection hours: logged in over REST, no socket
 
     RELOGIN_EVERY_SECS = constant.FEED_RELOGIN_EVERY_SECS
 
@@ -214,6 +215,10 @@ class XTSMarketFeed:
                 self._sub_batch = 1
                 logger.warning(f"[FEED:{self.name}] server allows one instrument per subscription request -- switching")
                 return await self._sub(chunk, code)
+            # no socket outside connection hours, so nothing else notices a token the broker ended
+            if self.suspended and ("token" in str(e).lower() or "authorization" in str(e).lower()) \
+                    and await self.relogin("token ended while the socket is closed"):
+                return await self.client.subscribe(self._instrument_bodies(chunk), code)
             raise
 
     async def relogin(self, why: str) -> bool:
@@ -297,8 +302,34 @@ class XTSMarketFeed:
             pass
 
 
-    async def start(self):
+    async def start(self, connect: bool = True):
+        """`connect=False` (outside connection hours): REST login only, the socket waits for resume()."""
         await self.client.login(self.app_key, self.secret)
+        if connect:
+            await self._connect()
+        else:
+            self.suspended = True
+        self._flush_task = asyncio.get_running_loop().create_task(self._flush_loop())
+
+
+    async def suspend(self):
+        """Planned close outside market hours: the socket goes, the subscription list stays."""
+        self.suspended = True
+        sio, self.sio = self.sio, None
+        if sio is not None:
+            await sio.stop()
+        self.connected = False
+
+
+    async def resume(self):
+        """Connection hours again: a fresh login (the broker's daily reset ended the old token)
+        and a new socket; on_connect resubscribes every instrument still held."""
+        await self.client.login(self.app_key, self.secret)
+        await self._connect()
+        self.suspended = False
+
+
+    async def _connect(self):
         query = {"token": self.client.token, "userID": self.client.user_id,
                  "publishFormat": self.publish_format, "broadcastMode": "Full"}
         # Classic XTS installs serve Socket.IO v2 (Engine.IO 3) at <path>/socket.io;
@@ -310,8 +341,8 @@ class XTSMarketFeed:
         try:
             await self.sio.start()
         except Exception as e:
+            self.sio = None
             raise XTSError(f"market data socket connect failed: {e}")
-        self._flush_task = asyncio.get_running_loop().create_task(self._flush_loop())
 
 
     async def stop(self):
@@ -427,6 +458,15 @@ class XTSMarketFeed:
                 self._apply_snapshot(await self.client.quotes(self._instrument_bodies(keys[i:i + 50]), MSG_TOUCHLINE))
             except XTSError as e:
                 logger.warning(f"[FEED:{self.name}] quotes failed: {e}")
+
+    async def peek(self, key: Key) -> dict:
+        """The broker's REST quote of one instrument, NOT written to the store (diagnostics only)."""
+        for q in await self.client.quotes(self._instrument_bodies([key]), MSG_TOUCHLINE):
+            touch = q.get("Touchline") or q
+            return {"ltp": touch.get("LastTradedPrice"), "bid": (touch.get("BidInfo") or {}).get("Price"),
+                    "ask": (touch.get("AskInfo") or {}).get("Price"), "last_traded_time": touch.get("LastTradedTime"),
+                    "last_update_time": touch.get("LastUpdateTime")}
+        return {}
 
 
 def _f(v):
