@@ -428,6 +428,7 @@ def _row_public(r: dict) -> dict:
         "version": r["version"], "broker_account_id": r.get("broker_account_id"), "mode": r["mode"],
         "trade_date": str(r["trade_date"]), "exit_date": str(r["exit_date"]), "status": r["status"],
         "status_reason": r.get("status_reason"), "resumable": r["status"] == "error" and store.is_resumable(r),
+        "restart_at": r.get("restart_at") or (r.get("strategy_snapshot") or {}).get("restart_at"),
         "realised_pnl": float(r.get("realised_pnl") or 0),
         "is_archived": r.get("is_archived", False), "created_at": str(r["created_at"]), "updated_at": str(r["updated_at"]),
     }

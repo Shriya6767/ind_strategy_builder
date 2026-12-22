@@ -229,6 +229,7 @@ class DeploymentRunner:
         self._resuming = False                    # a Resume retry window is running
         self._resume_until: datetime | None = None
         self.last_unpaused: datetime | None = None
+        self.restart_at: str | None = snap.get("restart_at")   # latest Restart, pending or done; never cleared
         self.legs: list[LegState] = []
         self._by_key: dict[Key, list[LegState]] = {}      # open legs by contract key
         self._waiting: list[LegState] = []                # legs with a pending conditional entry
@@ -270,6 +271,7 @@ class DeploymentRunner:
             if self.status not in ("paused", "scheduled"):
                 return
             when = self._restart_when(restart_at)
+            self._set_restart_at(when or now_ist())
             if when is None:
                 self._go_live()
             else:
@@ -308,7 +310,14 @@ class DeploymentRunner:
             raise ValueError(f"restart at {when:%Y-%m-%d %H:%M:%S} is after the exit time ({self.exit_date} {hms(self.exit_secs)})")
         return when
 
+    def _set_restart_at(self, when: datetime):
+        stamp = f"{when:%Y-%m-%d %H:%M:%S}"
+        if stamp != self.restart_at:
+            self.restart_at = stamp
+            self.db.submit(store.set_restart_at, self.id, stamp)
+
     async def _scheduled_restart(self, when: datetime):
+        self._set_restart_at(when)
         self._set_status("scheduled", f"{RESTART_REASON}{when:%Y-%m-%d %H:%M:%S}{self._hint()}")
         self._event(f"Restart scheduled at {when:%Y-%m-%d %H:%M:%S}")
         await asyncio.sleep(max(0.0, (when - now_ist()).total_seconds()))
@@ -455,6 +464,7 @@ class DeploymentRunner:
             "realised_pnl": round(self.realised, 2), "unrealised_pnl": round(unreal, 2),
             "mtm": round(self.realised + unreal, 2), "legs": legs, "updated": self.updated,
             "last_unpaused": self.last_unpaused.strftime("%Y-%m-%d %H:%M:%S") if self.last_unpaused else None,
+            "restart_at": self.restart_at,
             # overall risk as currently armed (overall_sl is the TRAILED stop, as a positive MTM distance)
             "overall_sl": (self._overall or {}).get("sl_now", (self._overall or {}).get("sl")),
             "overall_target": (self._overall or {}).get("tgt"),
