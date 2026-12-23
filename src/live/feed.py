@@ -177,6 +177,34 @@ def decode_binary_touchline(data: bytes) -> tuple[Key, float, float | None, floa
         return None
 
 
+_HDR_NEXT = struct.Struct("<bHhiHhH")      # isGzip, msgCode, seg, instId, bookType, marketType, uncompressedSize
+
+
+def walk_binary(data: bytes) -> tuple[list[tuple[int, Key]], int]:
+    """Log only: every packet header found in one socket message -> ([(msgCode, (segment, instrument_id))], bytes left unread).
+    Byte 0 belongs to the message, then packets follow one another (the broker's SDK sample reads them in a loop)."""
+    off, found = 1, []
+    try:
+        while off + _HDR_NEXT.size <= len(data):
+            is_gzip, msg, seg, inst_id, _bt, _mt, usz = _HDR_NEXT.unpack_from(data, off)
+            body = off + _HDR_NEXT.size
+            if is_gzip == 1:
+                (csz,) = struct.unpack_from("<H", data, body)
+                body += 2
+                end = body + csz
+            elif is_gzip == 0:
+                end = body + usz
+            else:
+                break
+            if end <= body or end > len(data):
+                break
+            found.append((int(msg), (int(seg), int(inst_id))))
+            off = end
+    except Exception:
+        pass
+    return found, len(data) - off
+
+
 # One market data socket
 class XTSMarketFeed:
     def __init__(self, origin: str, path: str, app_key: str, secret: str, store: TickStore,
@@ -193,6 +221,8 @@ class XTSMarketFeed:
         self.connected = False
         self._flush_task: asyncio.Task | None = None
         self._binary_warned = False
+        self._bin: dict | None = None             # log-only counters of the current BINARY_STATS_EVERY_SECS window
+        self._bin_dumps = 0
         self._relogin_at = 0.0
         self._sub_batch = 50
         self.suspended = False                    # outside connection hours: logged in over REST, no socket
@@ -274,6 +304,43 @@ class XTSMarketFeed:
         elif not self._binary_warned:
             self._binary_warned = True
             logger.warning(f"[FEED:{self.name}] could not decode a binary packet (len={len(data)} head={bytes(data[:20]).hex()})")
+        if isinstance(data, (bytes, bytearray)):
+            try:
+                self._binary_stats(bytes(data), decoded[0] if decoded else None)
+            except Exception:
+                pass
+
+
+    def _binary_stats(self, data: bytes, stored: Key | None):
+        """Log only -- no effect on any price: how many packets the socket messages carried, and for
+        how many instruments an update arrived in a packet after the first one (which is not stored)."""
+        now = time.time()
+        s = self._bin
+        if s is None:
+            s = self._bin = {"since": now, "msgs": 0, "multi": 0, "packets": 0, "unread": 0,
+                             "stored": set(), "skipped": set(), "codes": {}}
+        found, unread = walk_binary(data)
+        s["msgs"] += 1
+        s["packets"] += len(found)
+        s["unread"] += unread
+        if stored is not None:
+            s["stored"].add(stored)
+        for code, key in found[1:]:
+            s["skipped"].add(key)
+        for code, _key in found:
+            s["codes"][code] = s["codes"].get(code, 0) + 1
+        if len(found) > 1:
+            s["multi"] += 1
+        if (len(found) > 1 or unread) and self._bin_dumps < constant.BINARY_DUMPS:
+            self._bin_dumps += 1
+            logger.warning(f"[FEED:{self.name}] binary message with {len(found)} packets, {unread} bytes unread "
+                           f"(len={len(data)}): {[k for _c, k in found]} hex={data[:400].hex()}")
+        if now - s["since"] >= constant.BINARY_STATS_EVERY_SECS:
+            logger.info(f"[FEED:{self.name}] last {now - s['since']:.0f}s: {s['msgs']} socket messages carrying {s['packets']} packets, "
+                        f"{s['multi']} messages with more than one packet; stored updates for {len(s['stored'])} instruments, "
+                        f"updates NOT stored (packet after the first) for {len(s['skipped'])} instruments; "
+                        f"{len(self._refs)} subscribed; unread bytes {s['unread']}; message codes {s['codes']}")
+            self._bin = None
 
 
     def _apply_touchline_json(self, data):
