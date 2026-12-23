@@ -136,74 +136,45 @@ class TickStore:
                 self._close_candle(key, inst, c)
 
 
-# Binary 1501 packet decoder (doc: "Binary Marketdata Event"), layout verified against live
-# packets 2026-10-16: 16-byte header, a 2-byte compressedSize only when isGzip, payload raw-deflated.
-_HDR = struct.Struct("<bbHhiHhH")          # version, isGzip, msgCode, seg, instId, bookType, marketType, uncompressedSize
-
+# Binary market data (doc: "Binary Marketdata Event"), layout verified against live packets (2026-10-16, 2026-12-23):
+# byte 0 belongs to the socket message, then the packets follow one another -- one message carries the updates of
+# several instruments. Packet = 15-byte header, a 2-byte compressedSize only when isGzip, payload raw-deflated.
+_HDR = struct.Struct("<bHhiHhH")           # isGzip, msgCode, seg, instId, bookType, marketType, uncompressedSize
+_U16 = struct.Struct("<H")
+_HEAD = struct.Struct("<HHH")              # payload: messageCode, messageVersion, applicationType
+_TOUCH = struct.Struct("<hiqqiIhqiIhqi")   # seg, inst, exchangeTimestamp, bid row, ask row (size, price, orders, flag), lastUpdateTime, LTP
 
 # XTS 1.162 binary layout: prices are int32 scaled by the segment's divisor, sizes int64
 _PRICE_DIVISOR = {1: 100, 11: 100, 2: 100, 12: 100, 51: 100, 3: 10_000_000, 13: 10_000, 4: 10_000}
 
 
-def decode_binary_touchline(data: bytes, start: int = 0) -> tuple[Key, float, float | None, float | None] | None:
-    """-> ((segment, instrument_id), ltp, bid, ask) for the 1501 packet whose header begins at `start`, else None.
-    Payload: messageCode/messageVersion/applicationType, tokenID, [sequenceNumber, skipBytes],
-    segment, instrument, exchangeTimestamp, bid row, ask row, lastUpdateTime (int64), LTP."""
-    try:
-        _ver, is_gzip, msg, seg, inst_id, _bt, _mt, usz = _HDR.unpack_from(data, start)
-        off = start + _HDR.size
-        if is_gzip:
-            (csz,) = struct.unpack_from("<H", data, off); off += 2
-            payload = zlib.decompressobj(-15).decompress(data[off:off + csz])
+def decode_binary_message(data: bytes) -> list[tuple[Key, float, float | None, float | None]]:
+    """One socket message -> [((segment, instrument_id), ltp, bid, ask)] for every 1501 packet in it."""
+    ticks, off, size = [], 1, len(data)
+    while off + _HDR.size <= size:
+        is_gzip, _msg, seg, inst_id, _bt, _mt, usz = _HDR.unpack_from(data, off)
+        body = off + _HDR.size
+        if is_gzip == 1 and body + 2 <= size:
+            body += 2
+            off = body + _U16.unpack_from(data, body - 2)[0]
+        elif is_gzip == 0:
+            off = body + usz
         else:
-            payload = data[off:off + usz]
-        off = 0
-        code, version, _app = struct.unpack_from("<HHH", payload, off); off += 6
-        off += 8                                                     # tokenID uint64
-        if version >= 4:
-            off += 12                                                # sequenceNumber + skipBytes
-        if code != MSG_TOUCHLINE:
-            return None
-        seg2, inst2 = struct.unpack_from("<hi", payload, off); off += 6
-        off += 8                                                     # exchangeTimestamp
+            break
+        if off <= body or off > size:
+            break
+        try:
+            payload = zlib.decompressobj(-15).decompress(data[body:off]) if is_gzip else data[body:off]
+            code, version, _app = _HEAD.unpack_from(payload, 0)
+            if code != MSG_TOUCHLINE:
+                continue
+            # after the head: tokenID uint64, then sequenceNumber + skipBytes from version 4
+            seg2, inst2, _ts, _bs, bid, _bo, _bf, _as, ask, _ao, _af, _lut, ltp = _TOUCH.unpack_from(payload, 26 if version >= 4 else 14)
+        except Exception:
+            continue
         div = _PRICE_DIVISOR.get(int(seg2 or seg), 1)
-        _bs, bid_price, _bo, _bf = struct.unpack_from("<qiIh", payload, off); off += 18
-        _as, ask_price, _ao, _af = struct.unpack_from("<qiIh", payload, off); off += 18
-        off += 8                                                     # LastUpdateTime int64
-        (ltp,) = struct.unpack_from("<i", payload, off)
-        return ((int(seg2 or seg), int(inst2 or inst_id)), ltp / div,
-                (bid_price / div) if bid_price else None, (ask_price / div) if ask_price else None)
-    except Exception:
-        return None
-
-
-_HDR_NEXT = struct.Struct("<bHhiHhH")      # isGzip, msgCode, seg, instId, bookType, marketType, uncompressedSize
-
-
-def walk_binary(data: bytes) -> tuple[list[tuple[int, int, Key]], int]:
-    """Every packet of one socket message -> ([(offset, msgCode, (segment, instrument_id))], bytes left unread).
-    Byte 0 belongs to the message, then the packets follow one another: one message carries the updates of
-    several instruments (verified on live packets 2026-12-23: 4-5 per message; the broker's SDK sample reads them in a loop)."""
-    off, found = 1, []
-    try:
-        while off + _HDR_NEXT.size <= len(data):
-            is_gzip, msg, seg, inst_id, _bt, _mt, usz = _HDR_NEXT.unpack_from(data, off)
-            body = off + _HDR_NEXT.size
-            if is_gzip == 1:
-                (csz,) = struct.unpack_from("<H", data, body)
-                body += 2
-                end = body + csz
-            elif is_gzip == 0:
-                end = body + usz
-            else:
-                break
-            if end <= body or end > len(data):
-                break
-            found.append((off, int(msg), (int(seg), int(inst_id))))
-            off = end
-    except Exception:
-        pass
-    return found, len(data) - off
+        ticks.append(((int(seg2 or seg), int(inst2 or inst_id)), ltp / div, (bid / div) if bid else None, (ask / div) if ask else None))
+    return ticks
 
 
 # One market data socket
@@ -222,8 +193,6 @@ class XTSMarketFeed:
         self.connected = False
         self._flush_task: asyncio.Task | None = None
         self._binary_warned = False
-        self._bin: dict | None = None             # log-only counters of the current BINARY_STATS_EVERY_SECS window
-        self._bin_dumps = 0
         self._relogin_at = 0.0
         self._sub_batch = 50
         self.suspended = False                    # outside connection hours: logged in over REST, no socket
@@ -298,43 +267,14 @@ class XTSMarketFeed:
 
 
     def _on_binary(self, data):
-        data = bytes(data) if isinstance(data, (bytes, bytearray)) else b""
-        found, unread = walk_binary(data)
-        ticks = [t for off, _code, _key in found if (t := decode_binary_touchline(data, off - 1))]
-        if not found:
-            first = decode_binary_touchline(data)
-            ticks = [first] if first else []
+        if not isinstance(data, (bytes, bytearray)):
+            return
+        ticks = decode_binary_message(data)
         for key, ltp, bid, ask in ticks:
             self.store.update(key, ltp, None, bid, ask)
         if not ticks and not self._binary_warned:
             self._binary_warned = True
-            logger.warning(f"[FEED:{self.name}] could not decode a binary packet (len={len(data)} head={data[:20].hex()})")
-        try:
-            self._binary_stats(data, len(found), unread, [t[0] for t in ticks])
-        except Exception:
-            pass
-
-
-    def _binary_stats(self, data: bytes, packets: int, unread: int, stored: list[Key]):
-        """Log only: one line per BINARY_STATS_EVERY_SECS on what the socket delivered and how much of it was stored."""
-        now = time.time()
-        s = self._bin
-        if s is None:
-            s = self._bin = {"since": now, "msgs": 0, "packets": 0, "ticks": 0, "unread": 0, "stored": set()}
-        s["msgs"] += 1
-        s["packets"] += packets
-        s["ticks"] += len(stored)
-        s["unread"] += unread
-        s["stored"].update(stored)
-        if unread and self._bin_dumps < constant.BINARY_DUMPS:
-            self._bin_dumps += 1
-            logger.warning(f"[FEED:{self.name}] binary message with {unread} bytes unread after {packets} packets "
-                           f"(len={len(data)}) hex={data[:400].hex()}")
-        if now - s["since"] >= constant.BINARY_STATS_EVERY_SECS:
-            logger.info(f"[FEED:{self.name}] last {now - s['since']:.0f}s: {s['msgs']} socket messages, {s['packets']} packets, "
-                        f"{s['ticks']} prices stored for {len(s['stored'])} instruments ({len(self._refs)} subscribed); "
-                        f"unread bytes {s['unread']}")
-            self._bin = None
+            logger.warning(f"[FEED:{self.name}] could not decode a binary packet (len={len(data)} head={bytes(data[:20]).hex()})")
 
 
     def _apply_touchline_json(self, data):
@@ -519,15 +459,6 @@ class XTSMarketFeed:
                 self._apply_snapshot(await self.client.quotes(self._instrument_bodies(keys[i:i + 50]), MSG_TOUCHLINE))
             except XTSError as e:
                 logger.warning(f"[FEED:{self.name}] quotes failed: {e}")
-
-    async def peek(self, key: Key) -> dict:
-        """The broker's REST quote of one instrument, NOT written to the store (diagnostics only)."""
-        for q in await self.client.quotes(self._instrument_bodies([key]), MSG_TOUCHLINE):
-            touch = q.get("Touchline") or q
-            return {"ltp": touch.get("LastTradedPrice"), "bid": (touch.get("BidInfo") or {}).get("Price"),
-                    "ask": (touch.get("AskInfo") or {}).get("Price"), "last_traded_time": touch.get("LastTradedTime"),
-                    "last_update_time": touch.get("LastUpdateTime")}
-        return {}
 
 
 def _f(v):
