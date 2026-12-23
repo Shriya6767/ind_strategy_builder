@@ -245,6 +245,7 @@ class DeploymentRunner:
         self._entering = False
         self._armed = False
         self._pending_tasks: set[asyncio.Task] = set()
+        self._exits: set[asyncio.Task] = set()    # leg exits (stop / target) on their way: a square-off waits for them
         self._overall_reentry_left = 0
         self._overall_reverse = False
         self._overall_mode = "RE_ASAP"
@@ -1353,7 +1354,7 @@ class DeploymentRunner:
             reason, leg.exit_at_close, leg.exited_at_close = leg.exit_at_close, None, True
             leg.status = "exiting"
             self._event(f"Leg {leg.leg_number}: candle close -- exiting on the underlying {reason}")
-            self._spawn(self._exit_leg(leg, reason))
+            self._spawn_exit(leg, reason)
         for leg in [l for l in self.legs if l.enter_at_close]:
             leg.enter_at_close = False
             self._event(f"Leg {leg.leg_number}: candle close -- entering on the underlying momentum")
@@ -1429,7 +1430,7 @@ class DeploymentRunner:
                 logger.info(f"[RUN {self.id}] {msg} -- exit attempt {leg.exit_fails + 1}")
             else:
                 self._event(msg)
-            self._spawn(self._exit_leg(leg, hit))
+            self._spawn_exit(leg, hit)
 
     def _trade_realised(self) -> float:
         return sum(l.pnl for l in self.legs if l.trade_id == self._trade_id and l.status == "closed")
@@ -1497,8 +1498,6 @@ class DeploymentRunner:
         side = _flip(leg.side)
         ltp = self.store.ltp(leg.key) or leg.entry_price
         self._warn_if_stale(leg, "exit")
-        if self.store.age(leg.key) > self.STALE_LTP_SECS:
-            self._check_broker_quote(leg, f"{reason} exit")
         ls = self._ls(leg.leg_number)
         order_type = ls.exit_order_type
         _, bid, ask = self.store.quote(leg.key)
@@ -1582,7 +1581,6 @@ class DeploymentRunner:
         if upd is None or upd.status != "Filled":
             leg.status, leg.error = "open", f"exit {_order_outcome(upd)}"
             self._exit_problem(leg, f"Leg {leg.leg_number}: EXIT {_order_outcome(upd).upper()} -- position still open, square off manually")
-            self._check_broker_quote(leg, "exit not filled")
             self._exit_failed(leg)
             self._persist_leg(leg)
             return
@@ -1713,6 +1711,7 @@ class DeploymentRunner:
     async def _squareoff_all(self, reason: str):
         self._squaring = True
         exits = []
+        on_the_way = [l for l in self.legs if l.status == "exiting"]
         for leg in self.legs:
             if leg.status == "open":
                 leg.status = "exiting"
@@ -1727,8 +1726,14 @@ class DeploymentRunner:
                     await self.broker.cancel(leg.entry_order_id, leg.entry_payload.get("orderUniqueIdentifier", ""))
                 except XTSError:
                     pass
+        # a stop / target exit already on its way is waited for, never cut off (2026-12-23: the overall SL ended
+        # the strategy 5 ms after three leg stops fired and their exit orders were cancelled mid-flight)
+        exits += [t for t in self._exits if t is not asyncio.current_task()]
         if exits:
             await asyncio.gather(*exits, return_exceptions=True)
+        again = [self._exit_leg(l, reason) for l in on_the_way if l.status == "open"]
+        if again:                                  # that exit did not fill: the square-off exits the leg itself
+            await asyncio.gather(*again, return_exceptions=True)
         stuck = [l.leg_number for l in self.legs if l.status in ("open", "exiting")]
         if stuck:
             self._event(f"Legs still open after square-off: {stuck}", "error")
@@ -2248,48 +2253,17 @@ class DeploymentRunner:
         # log only -- never an event for the frontend (a quiet strike is normal; the index age tells a dead feed apart)
         logger.warning(f"[RUN {self.id}] Leg {leg.leg_number}: LTP {self.store.ltp(leg.key)} of {symbol} is {age:.0f}s old "
                        f"and not updated ({where}); SENSEX tick is {index_age:.0f}s old")
-        if where == "monitoring" and index_age <= self.STALE_LTP_SECS and secs_now() >= MARKET_OPEN_SECS + self.STALE_LTP_SECS:
-            self._check_broker_quote(leg, where, every=self.QUOTE_CHECK_EVERY_SECS)
-
-    QUOTE_CHECK_GAP_SECS = constant.QUOTE_CHECK_GAP_SECS
-    QUOTE_CHECK_EVERY_SECS = constant.QUOTE_CHECK_EVERY_SECS
-    _quote_checks: set = set()                # detached log-only tasks: they must outlive a runner that finishes
-    _quote_check_turn = asyncio.Lock()
-    _quote_checked: dict = {}                 # contract -> time of its last monitoring check, shared by every runner
-
-    def _check_broker_quote(self, leg: LegState, where: str, every: float = 0):
-        """Log only -- no event, no effect on any price or order: the quote we hold next to the
-        broker's REST quote of the same contract, to tell a strike nobody traded (both old) from
-        ticks that never reached us (the broker's quote is newer)."""
-        if leg.key is None or not hasattr(self.feed, "peek"):
-            return
-        if every:
-            if time.time() - DeploymentRunner._quote_checked.get(leg.key, 0) < every:
-                return
-            DeploymentRunner._quote_checked[leg.key] = time.time()
-        ltp, bid, ask = self.store.quote(leg.key)
-        head = (f"[RUN {self.id}] Leg {leg.leg_number}: quote check ({where}) {getattr(leg.contract, 'symbol', leg.key)} "
-                f"-- stored LTP {ltp} bid {bid} ask {ask}, {self.store.age(leg.key):.0f}s old")
-        asked = time.time()
-
-        async def fetch():
-            async with DeploymentRunner._quote_check_turn:
-                try:
-                    q = await asyncio.wait_for(self.feed.peek(leg.key), 10)
-                    logger.warning(f"{head}; broker quote {time.time() - asked:.1f}s later: {q}")
-                except Exception as e:
-                    logger.warning(f"{head}; broker quote failed: {e.__class__.__name__}: {e}")
-                await asyncio.sleep(self.QUOTE_CHECK_GAP_SECS)
-
-        t = asyncio.get_running_loop().create_task(fetch())
-        self._quote_checks.add(t)
-        t.add_done_callback(self._quote_checks.discard)
 
     def _spawn(self, coro):
         t = asyncio.get_running_loop().create_task(coro)
         self._pending_tasks.add(t)
         t.add_done_callback(self._spawn_done)
         return t
+
+    def _spawn_exit(self, leg: LegState, reason: str):
+        t = self._spawn(self._exit_leg(leg, reason))
+        self._exits.add(t)
+        t.add_done_callback(self._exits.discard)
 
     def _spawn_done(self, t: asyncio.Task):
         self._pending_tasks.discard(t)

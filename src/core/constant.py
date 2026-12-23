@@ -45,8 +45,6 @@ MARGIN_ERROR_MARKERS = ("margin", "insufficient", "fund")     # broker rejection
 REENTRY_CUTOFF_SECS = 60        # no fresh entry (re-entry / conditional fill) inside this window before exit_time
 STALE_LTP_SECS = 30             # log (never an event) when a leg's LTP is older than this
 STALE_WARN_EVERY_SECS = 30      # at most one such log line per leg per this interval
-QUOTE_CHECK_GAP_SECS = 1.0      # log-only broker quote checks (stale LTP) go out one at a time, this far apart
-QUOTE_CHECK_EVERY_SECS = 300    # a stale open leg under monitoring: one such check per contract per this interval, all strategies together
 RECONCILE_EVERY_SECS = 60       # live mode: compare open legs with the broker's position book this often
 RECONCILE_GRACE_SECS = 20       # a leg filled less than this long ago is not judged against the position book
 PREDECESSOR_POLL_SECS = 5       # how often a successor deployment checks whether the older one has exited
@@ -91,8 +89,6 @@ PRO_CLIENT_PLACEHOLDER = "*****"   # XTS gateway shorthand for a dealer's own PR
 SESSION_DEAD_MARKERS = ("session has been expired", "session expired", "invalid token", "token/authorization",
                         "wrong instance", "not logged in")
 FEED_RELOGIN_EVERY_SECS = 60    # a kicked market-data session logs in again at most this often
-BINARY_STATS_EVERY_SECS = 60    # log-only: one line per feed per this interval on the packets received and the prices stored
-BINARY_DUMPS = 3                # log-only: raw bytes of the first this-many messages per feed that could not be read to their end
 HOST_LOOKUP_DEFAULT_PASSWORD = "2021HostLookUpAccess"   # Symphony's documented default
 SIO_RECONNECT_MIN, SIO_RECONNECT_MAX = 1.0, 15.0
 SIO_KICK_MIN, SIO_KICK_MAX = 30.0, 300.0        # the server keeps closing the namespace (dead token)
