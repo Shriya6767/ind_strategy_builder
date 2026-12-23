@@ -2248,17 +2248,25 @@ class DeploymentRunner:
         # log only -- never an event for the frontend (a quiet strike is normal; the index age tells a dead feed apart)
         logger.warning(f"[RUN {self.id}] Leg {leg.leg_number}: LTP {self.store.ltp(leg.key)} of {symbol} is {age:.0f}s old "
                        f"and not updated ({where}); SENSEX tick is {index_age:.0f}s old")
+        if where == "monitoring" and index_age <= self.STALE_LTP_SECS and secs_now() >= MARKET_OPEN_SECS + self.STALE_LTP_SECS:
+            self._check_broker_quote(leg, where, every=self.QUOTE_CHECK_EVERY_SECS)
 
     QUOTE_CHECK_GAP_SECS = constant.QUOTE_CHECK_GAP_SECS
+    QUOTE_CHECK_EVERY_SECS = constant.QUOTE_CHECK_EVERY_SECS
     _quote_checks: set = set()                # detached log-only tasks: they must outlive a runner that finishes
     _quote_check_turn = asyncio.Lock()
+    _quote_checked: dict = {}                 # contract -> time of its last monitoring check, shared by every runner
 
-    def _check_broker_quote(self, leg: LegState, where: str):
+    def _check_broker_quote(self, leg: LegState, where: str, every: float = 0):
         """Log only -- no event, no effect on any price or order: the quote we hold next to the
         broker's REST quote of the same contract, to tell a strike nobody traded (both old) from
         ticks that never reached us (the broker's quote is newer)."""
         if leg.key is None or not hasattr(self.feed, "peek"):
             return
+        if every:
+            if time.time() - DeploymentRunner._quote_checked.get(leg.key, 0) < every:
+                return
+            DeploymentRunner._quote_checked[leg.key] = time.time()
         ltp, bid, ask = self.store.quote(leg.key)
         head = (f"[RUN {self.id}] Leg {leg.leg_number}: quote check ({where}) {getattr(leg.contract, 'symbol', leg.key)} "
                 f"-- stored LTP {ltp} bid {bid} ask {ask}, {self.store.age(leg.key):.0f}s old")
