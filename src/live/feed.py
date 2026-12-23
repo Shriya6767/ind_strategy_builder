@@ -145,13 +145,13 @@ _HDR = struct.Struct("<bbHhiHhH")          # version, isGzip, msgCode, seg, inst
 _PRICE_DIVISOR = {1: 100, 11: 100, 2: 100, 12: 100, 51: 100, 3: 10_000_000, 13: 10_000, 4: 10_000}
 
 
-def decode_binary_touchline(data: bytes) -> tuple[Key, float, float | None, float | None] | None:
-    """-> ((segment, instrument_id), ltp, bid, ask) for a 1501 packet, else None.
+def decode_binary_touchline(data: bytes, start: int = 0) -> tuple[Key, float, float | None, float | None] | None:
+    """-> ((segment, instrument_id), ltp, bid, ask) for the 1501 packet whose header begins at `start`, else None.
     Payload: messageCode/messageVersion/applicationType, tokenID, [sequenceNumber, skipBytes],
     segment, instrument, exchangeTimestamp, bid row, ask row, lastUpdateTime (int64), LTP."""
     try:
-        _ver, is_gzip, msg, seg, inst_id, _bt, _mt, usz = _HDR.unpack_from(data, 0)
-        off = _HDR.size
+        _ver, is_gzip, msg, seg, inst_id, _bt, _mt, usz = _HDR.unpack_from(data, start)
+        off = start + _HDR.size
         if is_gzip:
             (csz,) = struct.unpack_from("<H", data, off); off += 2
             payload = zlib.decompressobj(-15).decompress(data[off:off + csz])
@@ -180,9 +180,10 @@ def decode_binary_touchline(data: bytes) -> tuple[Key, float, float | None, floa
 _HDR_NEXT = struct.Struct("<bHhiHhH")      # isGzip, msgCode, seg, instId, bookType, marketType, uncompressedSize
 
 
-def walk_binary(data: bytes) -> tuple[list[tuple[int, Key]], int]:
-    """Log only: every packet header found in one socket message -> ([(msgCode, (segment, instrument_id))], bytes left unread).
-    Byte 0 belongs to the message, then packets follow one another (the broker's SDK sample reads them in a loop)."""
+def walk_binary(data: bytes) -> tuple[list[tuple[int, int, Key]], int]:
+    """Every packet of one socket message -> ([(offset, msgCode, (segment, instrument_id))], bytes left unread).
+    Byte 0 belongs to the message, then the packets follow one another: one message carries the updates of
+    several instruments (verified on live packets 2026-12-23: 4-5 per message; the broker's SDK sample reads them in a loop)."""
     off, found = 1, []
     try:
         while off + _HDR_NEXT.size <= len(data):
@@ -198,7 +199,7 @@ def walk_binary(data: bytes) -> tuple[list[tuple[int, Key]], int]:
                 break
             if end <= body or end > len(data):
                 break
-            found.append((int(msg), (int(seg), int(inst_id))))
+            found.append((off, int(msg), (int(seg), int(inst_id))))
             off = end
     except Exception:
         pass
@@ -297,49 +298,42 @@ class XTSMarketFeed:
 
 
     def _on_binary(self, data):
-        decoded = decode_binary_touchline(data) if isinstance(data, (bytes, bytearray)) else None
-        if decoded:
-            key, ltp, bid, ask = decoded
+        data = bytes(data) if isinstance(data, (bytes, bytearray)) else b""
+        found, unread = walk_binary(data)
+        ticks = [t for off, _code, _key in found if (t := decode_binary_touchline(data, off - 1))]
+        if not found:
+            first = decode_binary_touchline(data)
+            ticks = [first] if first else []
+        for key, ltp, bid, ask in ticks:
             self.store.update(key, ltp, None, bid, ask)
-        elif not self._binary_warned:
+        if not ticks and not self._binary_warned:
             self._binary_warned = True
-            logger.warning(f"[FEED:{self.name}] could not decode a binary packet (len={len(data)} head={bytes(data[:20]).hex()})")
-        if isinstance(data, (bytes, bytearray)):
-            try:
-                self._binary_stats(bytes(data), decoded[0] if decoded else None)
-            except Exception:
-                pass
+            logger.warning(f"[FEED:{self.name}] could not decode a binary packet (len={len(data)} head={data[:20].hex()})")
+        try:
+            self._binary_stats(data, len(found), unread, [t[0] for t in ticks])
+        except Exception:
+            pass
 
 
-    def _binary_stats(self, data: bytes, stored: Key | None):
-        """Log only -- no effect on any price: how many packets the socket messages carried, and for
-        how many instruments an update arrived in a packet after the first one (which is not stored)."""
+    def _binary_stats(self, data: bytes, packets: int, unread: int, stored: list[Key]):
+        """Log only: one line per BINARY_STATS_EVERY_SECS on what the socket delivered and how much of it was stored."""
         now = time.time()
         s = self._bin
         if s is None:
-            s = self._bin = {"since": now, "msgs": 0, "multi": 0, "packets": 0, "unread": 0,
-                             "stored": set(), "skipped": set(), "codes": {}}
-        found, unread = walk_binary(data)
+            s = self._bin = {"since": now, "msgs": 0, "packets": 0, "ticks": 0, "unread": 0, "stored": set()}
         s["msgs"] += 1
-        s["packets"] += len(found)
+        s["packets"] += packets
+        s["ticks"] += len(stored)
         s["unread"] += unread
-        if stored is not None:
-            s["stored"].add(stored)
-        for code, key in found[1:]:
-            s["skipped"].add(key)
-        for code, _key in found:
-            s["codes"][code] = s["codes"].get(code, 0) + 1
-        if len(found) > 1:
-            s["multi"] += 1
-        if (len(found) > 1 or unread) and self._bin_dumps < constant.BINARY_DUMPS:
+        s["stored"].update(stored)
+        if unread and self._bin_dumps < constant.BINARY_DUMPS:
             self._bin_dumps += 1
-            logger.warning(f"[FEED:{self.name}] binary message with {len(found)} packets, {unread} bytes unread "
-                           f"(len={len(data)}): {[k for _c, k in found]} hex={data[:400].hex()}")
+            logger.warning(f"[FEED:{self.name}] binary message with {unread} bytes unread after {packets} packets "
+                           f"(len={len(data)}) hex={data[:400].hex()}")
         if now - s["since"] >= constant.BINARY_STATS_EVERY_SECS:
-            logger.info(f"[FEED:{self.name}] last {now - s['since']:.0f}s: {s['msgs']} socket messages carrying {s['packets']} packets, "
-                        f"{s['multi']} messages with more than one packet; stored updates for {len(s['stored'])} instruments, "
-                        f"updates NOT stored (packet after the first) for {len(s['skipped'])} instruments; "
-                        f"{len(self._refs)} subscribed; unread bytes {s['unread']}; message codes {s['codes']}")
+            logger.info(f"[FEED:{self.name}] last {now - s['since']:.0f}s: {s['msgs']} socket messages, {s['packets']} packets, "
+                        f"{s['ticks']} prices stored for {len(s['stored'])} instruments ({len(self._refs)} subscribed); "
+                        f"unread bytes {s['unread']}")
             self._bin = None
 
 
