@@ -91,8 +91,8 @@ PRO_CLIENT_PLACEHOLDER = "*****"   # XTS gateway shorthand for a dealer's own PR
 SESSION_DEAD_MARKERS = ("session has been expired", "session expired", "invalid token", "token/authorization",
                         "wrong instance", "not logged in")
 FEED_RELOGIN_EVERY_SECS = 60    # a kicked market-data session logs in again at most this often
-BINARY_STATS_EVERY_SECS = 60    # log-only: one line per feed per this interval on how many packets the socket messages carried
-BINARY_DUMPS = 3                # log-only: raw bytes of the first this-many multi-packet messages per feed
+BINARY_STATS_EVERY_SECS = 60    # log-only: one line per feed per this interval on the packets received and the prices stored
+BINARY_DUMPS = 3                # log-only: raw bytes of the first this-many messages per feed that could not be read to their end
 HOST_LOOKUP_DEFAULT_PASSWORD = "2021HostLookUpAccess"   # Symphony's documented default
 SIO_RECONNECT_MIN, SIO_RECONNECT_MAX = 1.0, 15.0
 SIO_KICK_MIN, SIO_KICK_MAX = 30.0, 300.0        # the server keeps closing the namespace (dead token)
