@@ -45,7 +45,7 @@ class InstrumentMaster:
             lots[c.lot_size] = lots.get(c.lot_size, 0) + 1
         self._strikes = {k: np.array(sorted(v), dtype=np.int64) for k, v in strikes.items()}
         self.expiries: list[date] = sorted({c.expiry for c in contracts})
-        self.lot_size: int = max(lots, key=lots.get) if lots else 20
+        self.lot_size: int = max(lots, key=lots.get) if lots else 25
         # month -> last expiry listed in that month (the monthly contract)
         self._monthly: dict[tuple[int, int], date] = {}
         for e in self.expiries:
@@ -115,7 +115,7 @@ class InstrumentMaster:
                     expiry=expiry,
                     strike=int(round(float(p[17]))),
                     option_type=opt,
-                    lot_size=int(float(p[12]) or 0) or 20,
+                    lot_size=int(float(p[12]) or 0) or 25,
                     tick_size=float(p[11] or 0.05) or 0.05,
                     freeze_qty=int(float(p[10]) or 0),
                     symbol=(p[19] if len(p) > 19 and p[19] else p[4]).strip(),
